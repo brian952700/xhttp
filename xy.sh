@@ -55,6 +55,9 @@ stage() {
     output=$(
         printf '\n  '; paint 36 '────────────────────────────────'
         printf '\n  '; paint 36 "[$1/$2] $3"
+        if [[ ${show_install_output:-no} == yes ]]; then
+            printf '\n  '; paint 36 "$(installation_bar "$(($1 - 1))" "$2")"
+        fi
         if [[ -n ${4:-} ]]; then
             printf '\n  '; paint 90 "$4"
         fi
@@ -65,77 +68,26 @@ field() { printf '  %-12s ' "$1"; paint "$3" "$2"; printf '\n'; }
 
 # 只包装外部命令，避免改变 shell 函数中的失败语义。
 # 终端收起成功命令的重复输出，失败完整显示；日志/XY_VERBOSE=1 保留输出。
-# 只在交互终端更新一行，避免慢速 SSH 会话积累进度输出。
-show_wait_status() {
-    local output=$1 marker=$2 interval=5 elapsed=0 sleeper= sample percent
-    local previous_percent= filled bar progress_pattern='^[#[:blank:]]+([0-9]{1,3}\.[0-9]+)%[[:blank:]]*$'
-    trap 'if [[ -n $sleeper ]]; then kill "$sleeper" 2>/dev/null || :; fi; exit 0' TERM
-    if [[ ${TERM:-dumb} == dumb ]]; then
-        sleep 5 &
-        sleeper=$!
-        wait "$sleeper" && hint "$install_wait_message"
-        exit 0
-    fi
-    if [[ ${download_progress:-no} == yes ]]; then interval=1; fi
-    while true; do
-        sleep "$interval" &
-        sleeper=$!
-        wait "$sleeper" || exit 0
-        sleeper=
-        elapsed=$((elapsed + interval))
-        if [[ ${download_progress:-no} == yes ]]; then
-            sample=$(tail -c 4096 -- "$output" | tr '\r' '\n' | tail -n 1)
-            if [[ $sample =~ $progress_pattern ]]; then
-                percent=${BASH_REMATCH[1]}
-                if [[ $percent != "$previous_percent" ]]; then
-                    : > "$marker"
-                    filled=$((10#${percent%.*} / 5))
-                    printf -v bar '%*s' "$filled" ''
-                    printf '\r\033[K  下载进度 [%.20s] %s%%' "${bar// /#}--------------------" "$percent"
-                    previous_percent=$percent
-                    continue
-                fi
-            fi
-        fi
-        if (( elapsed % 5 == 0 )); then
-            : > "$marker"
-            printf '\r\033[K  %s 已等待 %d 秒' "$install_wait_message" "$elapsed"
-        fi
-    done
+installation_bar() {
+    local completed=$1 total=$2 filled empty
+    printf -v filled '%*s' "$completed" ''
+    printf -v empty '%*s' "$((total - completed))" ''
+    printf '安装阶段 [%s%s] 已完成 %d/%d' "${filled// /#}" "${empty// /-}" "$completed" "$total"
 }
 
 run_logged() (
-    if [[ ! -t 1 || ${XY_VERBOSE:-0} == 1 ]]; then "$@"; exit $?; fi
-    local output rc=0 wait_notice= marker
+    if [[ ${show_install_output:-no} == yes || ! -t 1 || ${XY_VERBOSE:-0} == 1 ]]; then
+        "$@"; exit $?
+    fi
+    local output rc=0
     output=$(mktemp)
-    marker=$output.visible
-    stop_wait_notice() {
-        if [[ -n $wait_notice ]]; then
-            kill "$wait_notice" 2>/dev/null || :
-            wait "$wait_notice" 2>/dev/null || :
-            wait_notice=
-        fi
-        if [[ -e $marker ]]; then
-            printf '\r\033[K'
-            rm -f -- "$marker"
-        fi
-    }
-    trap 'stop_wait_notice; rm -f -- "$output"' EXIT
+    trap 'rm -f -- "$output"' EXIT
     trap 'exit 130' INT
     trap 'exit 143' TERM
-    if [[ -n ${install_wait_message:-} ]]; then
-        show_wait_status "$output" "$marker" </dev/null 9>&- &
-        wait_notice=$!
-    fi
     "$@" >"$output" 2>&1 || rc=$?
-    stop_wait_notice
     if (( rc != 0 )); then
         error "执行失败（退出码 $rc），详细输出：" >&2
-        if [[ ${download_progress:-no} == yes ]]; then
-            tr '\r' '\n' < "$output" | sed -E '/^[#[:blank:]]+[0-9]{1,3}\.[0-9]+%[[:blank:]]*$/d' >&2
-        else
-            cat "$output" >&2
-        fi
+        cat "$output" >&2
     fi
     exit "$rc"
 )
@@ -177,17 +129,11 @@ show_menu() {
 
 new_uuid() { cat /proc/sys/kernel/random/uuid; }
 download() {
-    local -a command=(curl)
-    local download_progress=no
-    if [[ -n ${install_wait_message:-} && ${XY_VERBOSE:-0} != 1 && -t 1 ]]; then
-        if [[ ${TERM:-dumb} == dumb ]]; then
-            command=(run_logged curl --silent)
-        else
-            command=(run_logged curl --progress-bar)
-            download_progress=yes
-        fi
+    local -a progress=()
+    if [[ ${show_install_output:-no} == yes && -t 2 && ${TERM:-dumb} != dumb ]]; then
+        progress=(--progress-bar)
     fi
-    "${command[@]}" --fail --show-error --location --proto '=https' --tlsv1.2 \
+    curl "${progress[@]}" --fail --show-error --location --proto '=https' --tlsv1.2 \
         --retry 3 --connect-timeout 20 --max-time 300 "$1" -o "$2"
 }
 lock() { install -d -o root -g root -m 0700 /run/xy; exec 9>"$LOCK"; flock -w 120 9 || die '另一项操作仍在进行，请稍后再试。'; }
@@ -552,7 +498,7 @@ restore_xray_upgrade() {
 install_xray() (
     set -e
     local work= existing=0 rollback=0 was_active=0 invocation= enabled= file
-    local PORT XPATH UUID INSTALL_CONFIRMED phase='检查系统及依赖' install_wait_message
+    local PORT XPATH UUID INSTALL_CONFIRMED phase='检查系统及依赖' show_install_output=yes
     local core=/usr/local/bin/xray geodata=/usr/local/share/xray
     local -a upgrade_files=("$core" "$geodata/geoip.dat" "$geodata/geosite.dat"
                              "$CONFIG" "$CERT" "$KEY" "$DOMAIN_FILE")
@@ -577,7 +523,6 @@ install_xray() (
     section '安装 / 更新环境'
     hint '按阶段完成依赖、Xray、证书和服务部署，请等待每一步结束。'
     stage 1 4 '检查系统及依赖…'
-    install_wait_message='仍在等待系统依赖处理完成…'
     dependencies
     success '系统依赖检查完成。'
     if [[ -f $CONFIG ]]; then
@@ -599,7 +544,6 @@ install_xray() (
     work=$(mktemp -d)
     phase='安装 / 更新 Xray'
     stage 2 4 '安装 / 更新 Xray…' '正在下载或更新 Xray 核心，请稍候…'
-    install_wait_message='仍在等待 Xray 下载或更新完成…'
     if (( existing )); then
         [[ -s $DOMAIN_FILE ]] || die '旧配置缺少 /etc/xray-cert/domain.txt，请先补入实际域名。'
         DOMAIN=$(cat "$DOMAIN_FILE")
@@ -655,12 +599,10 @@ install_xray() (
     fi
     phase='准备域名证书'
     stage 3 4 '准备域名证书…' '正在检查或申请证书，请稍候…'
-    install_wait_message='仍在等待证书工具完成…'
     prepare_certificate
     success '域名证书已准备完成。'
     phase='检查配置并启动服务'
     stage 4 4 '检查配置并启动服务…'
-    install_wait_message='仍在等待配置检查完成…'
     if (( rollback )); then
         apply_config "$work/candidate.json" yes "$DOMAIN" yes
     else
@@ -669,6 +611,7 @@ install_xray() (
     systemctl enable xray
     rollback=0
     section '安装结果'
+    say "$(installation_bar 4 4)"
     success '安装/更新完成；证书续期回调已注册。'
     field '服务状态' '运行中' 32
     list_users

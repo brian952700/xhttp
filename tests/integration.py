@@ -182,6 +182,7 @@ def main():
     Path('/run/xy').mkdir(mode=0o700, exist_ok=True)
     run('flock', '-n', '/run/xy/manager.lock', 'true')
     child.sendline('')
+    child.expect_exact('安装阶段 [####] 已完成 4/4')
     child.expect_exact('安装/更新完成；证书续期回调已注册。')
     resume(child)
     check('downloaded manager matches checkout', Path('/usr/local/bin/xy').read_bytes() == (ROOT / 'xy.sh').read_bytes())
@@ -248,6 +249,9 @@ def main():
     check('failed command details and exit status preserved', rc == 23 and 'detailed-failure' in failed)
     verbose, rc = terminal_output("run_logged bash -c 'echo routine-detail'", {'XY_VERBOSE': '1'})
     check('verbose mode retains successful command details', rc == 0 and 'routine-detail' in verbose)
+
+    live, rc = terminal_output("show_install_output=yes; run_logged bash -c 'echo install-detail'")
+    check('install mode displays command output by default', rc == 0 and 'install-detail' in live)
 
     username = 'ci "quoted" \\ user #&中文'
     child.sendline('2')
