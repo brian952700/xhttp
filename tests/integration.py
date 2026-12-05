@@ -392,6 +392,9 @@ install_xray'''
           active() and digest(Path(f'/proc/{main_pid()}/exe')) == digest(core) != previous[0][0] and
           snapshot()[1:5] == previous[1:5] and snapshot()[-1] == previous[-1])
     proxy_test(admin)
+    upgraded_pid = main_pid()
+    manager(pinned_download + 'install_xray')
+    check('identical update leaves Xray running without a restart', main_pid() == upgraded_pid)
 
     before = CONFIG.read_bytes()
     Path('/tmp/invalid.json').write_text('{invalid')

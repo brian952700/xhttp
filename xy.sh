@@ -900,14 +900,17 @@ uninstall_all() (
     # 先下载并校验，避免网络失败后才发现服务已经停止。
     download "$INSTALL_URL" "$work/install-release.sh"
     bash -n "$work/install-release.sh"
-    run_logged bash "$work/install-release.sh" remove --purge
+    local shared_acme=no
     if [[ -s $DOMAIN_FILE ]]; then
         DOMAIN=$(cat "$DOMAIN_FILE")
         domain_valid "$DOMAIN" || die '域名记录无效，停止卸载。'
         select_acme
-        if [[ $ACME_BASE == /root/.acme.sh ]]; then
-            "$ACME" --home "$ACME_BASE" --remove -d "$DOMAIN" "${ECC[@]}"
-        fi
+        if [[ $ACME_BASE == /root/.acme.sh ]]; then shared_acme=yes; fi
+    fi
+    run_logged bash "$work/install-release.sh" remove --purge
+    if [[ $shared_acme == yes ]] &&
+       ! "$ACME" --home "$ACME_BASE" --remove -d "$DOMAIN" "${ECC[@]}"; then
+        warn '未能停止共享 ACME 环境中的续期，请检查 acme.sh 日志。'
     fi
     rm -f -- /etc/cron.d/xy-acme
     # 固定目录；不删除共享 acme.sh、系统依赖、其他站点或其他 crontab 条目。
