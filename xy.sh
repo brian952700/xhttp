@@ -358,10 +358,12 @@ prepare_certificate() {
     if [[ $ACME_BASE == "$ACME_HOME" ]]; then
         # 单独的 cron 文件，避免 acme.sh 管理 root crontab 时影响其他安装。
         printf '%s\n' 'SHELL=/bin/sh' 'PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin' \
-            '17 3 * * * root /etc/xray-cert/acme/acme.sh --cron --home /etc/xray-cert/acme >>/var/log/xy-acme.log 2>&1' > "$work/xy-acme"
+            '17 3 * * * root /usr/local/bin/xy --renew-cron >>/var/log/xy-acme.log 2>&1' > "$work/xy-acme"
         install -o root -g root -m 0644 "$work/xy-acme" /etc/cron.d/xy-acme
     fi
-    run_logged "$ACME" --home "$ACME_BASE" --upgrade --auto-upgrade
+    if ! run_logged "$ACME" --home "$ACME_BASE" --upgrade --auto-upgrade; then
+        warn 'ACME 工具更新失败，继续使用已安装的工具处理证书。'
+    fi
     # 不强制刷新未到期证书，避免重复运行触发 CA 限额。
     acme_cert_dir=$ACME_BASE/$DOMAIN
     [[ ${#ECC[@]} -eq 0 ]] || acme_cert_dir=${acme_cert_dir}_ecc
@@ -495,9 +497,30 @@ restore_xray_upgrade() {
     return "$failed"
 }
 
+deployment_fingerprint() {
+    local state pid file
+    state=$(systemctl show -p InvocationID -p MainPID -p NeedDaemonReload xray) || return
+    [[ $state == *'NeedDaemonReload=no'* ]] || return 1
+    pid=$(sed -n 's/^MainPID=//p' <<< "$state")
+    [[ $pid =~ ^[1-9][0-9]*$ && /proc/$pid/exe -ef /usr/local/bin/xray ]] || return 1
+    systemctl is-active --quiet xray || return 1
+    {
+        printf '%s\n' "$state"
+        systemctl cat xray || return
+        for file in "$@"; do
+            if [[ -f $file ]]; then
+                stat -Lc '%a %u %g' -- "$file" && sha256sum -- "$file" || return
+            else
+                printf 'missing %s\n' "$file"
+            fi
+        done
+    } | sha256sum
+}
+
 install_xray() (
     set -e
     local work= existing=0 rollback=0 was_active=0 invocation= enabled= file
+    local first_installer=0
     local PORT XPATH UUID INSTALL_CONFIRMED phase='检查系统及依赖' show_install_output=yes
     local core=/usr/local/bin/xray geodata=/usr/local/share/xray
     local -a upgrade_files=("$core" "$geodata/geoip.dat" "$geodata/geosite.dat"
@@ -506,6 +529,10 @@ install_xray() (
         local rc=$?
         trap '' HUP INT TERM
         if (( rc != 0 )); then installation_failure "$phase" "$rc" >&2; fi
+        if (( rc != 0 && first_installer )) && [[ -f $CONFIG && ! -L $CONFIG ]] &&
+           { [[ ! -s $CONFIG ]] || jq -es 'length == 1 and .[0] == {}' "$CONFIG" >/dev/null 2>&1; }; then
+            rm -f -- "$CONFIG" || warn '未能清理首次安装的占位配置。'
+        fi
         if (( rollback )); then
             if ! restore_xray_upgrade "$work/previous" "$invocation" "$was_active" "$enabled" "${upgrade_files[@]}"; then
                 error "升级恢复未完成，备份保留于：$work/previous。" >&2
@@ -576,6 +603,7 @@ install_xray() (
             atomic_copy "$work/geodata/geosite.dat" "$geodata/geosite.dat"
         fi
     else
+        if (( ! existing )); then first_installer=1; fi
         run_logged bash "$work/install-release.sh" install
     fi
     success 'Xray 核心安装 / 更新完成。'
@@ -603,13 +631,25 @@ install_xray() (
     success '域名证书已准备完成。'
     phase='检查配置并启动服务'
     stage 4 4 '检查配置并启动服务…'
-    if (( rollback )); then
+    local fingerprint stamp=/run/xy/deployed.sha
+    if (( rollback )) && [[ -s $stamp ]] &&
+       cmp -s "$work/candidate.json" "$CONFIG" &&
+       cmp -s "$STAGE/server.crt" "$CERT" && cmp -s "$STAGE/server.key" "$KEY" &&
+       openssl x509 -in "$CERT" -noout -checkend 86400 >/dev/null &&
+       fingerprint=$(deployment_fingerprint "${upgrade_files[@]}") &&
+       [[ $fingerprint == "$(cat "$stamp")" ]]; then
+        say '部署文件与运行状态一致，跳过重启。'
+    elif (( rollback )); then
         apply_config "$work/candidate.json" yes "$DOMAIN" yes
     else
         apply_config "$work/candidate.json" yes "$DOMAIN"
     fi
-    systemctl enable xray
+    if [[ $(systemctl is-enabled xray 2>/dev/null) != enabled ]]; then systemctl enable xray; fi
     rollback=0
+    if fingerprint=$(deployment_fingerprint "${upgrade_files[@]}") &&
+       printf '%s\n' "$fingerprint" > "$work/deployed.sha"; then
+        atomic_copy "$work/deployed.sha" "$stamp" || :
+    fi
     section '安装结果'
     say "$(installation_bar 4 4)"
     success '安装/更新完成；证书续期回调已注册。'
@@ -618,10 +658,20 @@ install_xray() (
     hint '以后输入 xy 打开管理菜单；普通用户使用 sudo xy。'
 )
 
+renew_cron() (
+    set -e
+    lock
+    XY_CRON_LOCK=1 "$ACME_HOME/acme.sh" --cron --home "$ACME_HOME"
+)
+
 renew_reload() (
     set -e
     [[ ${XY_STAGE_ONLY:-0} != 1 ]] || exit 0
-    lock
+    if [[ ${XY_CRON_LOCK:-0} == 1 ]]; then
+        [[ /proc/self/fd/9 -ef $LOCK ]] && flock -n 9 || die '证书续期未取得有效操作锁。'
+    else
+        lock
+    fi
     require_tools
     managed_config
     if [[ -n ${1:-} ]]; then
@@ -850,6 +900,7 @@ uninstall_all() (
     # 先下载并校验，避免网络失败后才发现服务已经停止。
     download "$INSTALL_URL" "$work/install-release.sh"
     bash -n "$work/install-release.sh"
+    run_logged bash "$work/install-release.sh" remove --purge
     if [[ -s $DOMAIN_FILE ]]; then
         DOMAIN=$(cat "$DOMAIN_FILE")
         domain_valid "$DOMAIN" || die '域名记录无效，停止卸载。'
@@ -859,7 +910,6 @@ uninstall_all() (
         fi
     fi
     rm -f -- /etc/cron.d/xy-acme
-    run_logged bash "$work/install-release.sh" remove --purge
     # 固定目录；不删除共享 acme.sh、系统依赖、其他站点或其他 crontab 条目。
     rm -rf -- /usr/local/etc/xray /etc/xray-cert
     rm -f -- /var/log/xray_cron_error.log /var/log/xy-acme.log /usr/local/bin/xy
@@ -869,6 +919,11 @@ uninstall_all() (
 
 main() {
     platform
+    if [[ ${1:-} == --renew-cron ]]; then
+        [[ $# -eq 1 ]] || die '续期任务参数过多。'
+        renew_cron
+        return $?
+    fi
     if [[ ${1:-} == --renew-reload ]]; then
         [[ $# -le 2 ]] || die '续期回调参数过多。'
         renew_reload "${2:-}" >>/var/log/xray_cron_error.log 2>&1
