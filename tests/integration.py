@@ -61,6 +61,12 @@ def close(child):
     check('interactive command exit status', child.exitstatus == 0)
 
 
+def expect_install(child, message):
+    failure = child.expect_exact([message, '安装未完成：', pexpect.EOF])
+    if failure:
+        raise AssertionError(f'Installation ended while waiting for {message!r}: {child.before[-3000:]}')
+
+
 def resume(child):
     child.expect_exact(PAUSE)
     child.sendline('')
@@ -145,6 +151,20 @@ def main():
     check('minimal system has no curl/jq/socat/cron', all(shutil.which(c) is None for c in ('curl', 'jq', 'socat', 'cron')))
     run('apt-get', 'update')
     run('apt-get', 'install', '-y', 'curl', 'ca-certificates', env=dict(os.environ, DEBIAN_FRONTEND='noninteractive'))
+    # Keep the public bootstrap and upstream installer, while pinning release
+    # selection inside this disposable container.
+    bash_wrapper = Path('/usr/local/bin/bash')
+    with bash_wrapper.open('x') as wrapper:
+        wrapper.write("""#!/usr/bin/bash
+if [[ $# -ge 2 && ${1##*/} == install-release.sh && ${2:-} == install ]]; then
+    for option in "$@"; do
+        if [[ $option == --version ]]; then exec /usr/bin/bash "$@"; fi
+    done
+    exec /usr/bin/bash "$@" --version v26.11.9
+fi
+exec /usr/bin/bash "$@"
+""")
+    bash_wrapper.chmod(0o755)
     child = spawn('bash', ['-c', bootstrap])
     child.expect_exact('请输入域名（已解析到本服务器）：')
     child.sendline('missing.example.test')
@@ -154,7 +174,7 @@ def main():
     child.sendline('/ci')
     child.expect_exact('确认并继续？[Y/n]（输入 e 重新填写）：')
     child.sendline('')
-    child.expect_exact('证书申请失败')
+    expect_install(child, '证书申请失败')
     resume(child)
     check('failed first issuance leaves no active domain or config',
           not Path('/etc/xray-cert/domain.txt').exists() and not CONFIG.exists())
@@ -182,8 +202,8 @@ def main():
     Path('/run/xy').mkdir(mode=0o700, exist_ok=True)
     run('flock', '-n', '/run/xy/manager.lock', 'true')
     child.sendline('')
-    child.expect_exact('安装阶段 [####] 已完成 4/4')
-    child.expect_exact('安装/更新完成；证书续期回调已注册。')
+    expect_install(child, '安装阶段 [####] 已完成 4/4')
+    expect_install(child, '安装/更新完成；证书续期回调已注册。')
     resume(child)
     check('downloaded manager matches checkout', Path('/usr/local/bin/xy').read_bytes() == (ROOT / 'xy.sh').read_bytes())
     check('real Xray service active after first install', active())
@@ -268,7 +288,7 @@ def main():
           any(line.endswith(username) for line in exports if '用户名' in line))
     before = content()
     child.sendline('1')
-    child.expect_exact('安装/更新完成；证书续期回调已注册。')
+    expect_install(child, '安装/更新完成；证书续期回调已注册。')
     resume(child)
     check('update preserves every existing user and setting', content() == before)
 

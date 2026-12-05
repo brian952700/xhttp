@@ -45,3 +45,21 @@ jobs:
       - name: Cleanup disposable environment
         if: always()
         run: docker rm -f xy-ci || true
+  latest-release-probe:
+    name: GitHub Xray latest release probe
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    continue-on-error: true
+    steps:
+      - name: Check public release endpoint and record rate-limit headers
+        run: |
+          status=$(curl -sS --connect-timeout 10 --max-time 30 \
+            -D /tmp/xray-release.headers -o /tmp/xray-release.json -w '%{http_code}' \
+            https://api.github.com/repos/XTLS/Xray-core/releases/latest)
+          printf 'GitHub HTTP status: %s\n' "$status"
+          grep -Ei '^(x-ratelimit-|retry-after:|x-github-request-id:)' /tmp/xray-release.headers || true
+          if [[ "$status" != 200 ]]; then
+            jq -r '.message // empty' /tmp/xray-release.json || true
+            exit 1
+          fi
+          jq -er '.tag_name | select(type == "string" and length > 0)' /tmp/xray-release.json
