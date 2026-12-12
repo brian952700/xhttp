@@ -1,4 +1,4 @@
-"""Debian 12/13 systemd integration. Only public CA operations are replaced.
+"""Debian 12/13 systemd integration with pinned Xray versions and a local ACME fixture.
 
 Runs only in the disposable CI container. Downloads/installs the real Xray core;
 the local TLS certificate is self-signed and NEVER claims ACME validation.
@@ -47,6 +47,19 @@ def digest(path):
 
 def active():
     return run('systemctl', 'is-active', '--quiet', 'xray', check=False).returncode == 0
+
+
+def service_instance():
+    return run('systemctl', 'show', '-p', 'MainPID', '-p', 'InvocationID', 'xray',
+               capture_output=True).stdout.strip()
+
+
+def check_reapply(label):
+    instance = service_instance()
+    # Simulate the upstream installer's successful "already current" return.
+    manager("""download() { printf 'exit 0\\n' > "$2"; }
+install_xray""")
+    check(label + ': unchanged update keeps the same process', active() and service_instance() == instance)
 
 
 def spawn(command, args=()):
@@ -141,7 +154,14 @@ def main():
     # Verify anonymous public URLs and ensure this run tests this checkout.
     for name in ('install.sh', 'xy.sh'):
         downloaded = Path('/tmp') / ('public-' + name)
-        run('curl', '-fsSL', '--retry', '3', RAW + name, '-o', str(downloaded))
+        for attempt in range(5):
+            run('curl', '-fsSL', '--retry', '3', '--connect-timeout', '10', '--max-time', '30',
+                RAW + name, '-o', str(downloaded))
+            if downloaded.read_bytes() == (ROOT / name).read_bytes():
+                break
+            if attempt < 4:
+                print('Waiting for GitHub Raw to serve this checkout:', name, flush=True)
+                time.sleep(10)
         check('public URL exact checkout: ' + name, downloaded.read_bytes() == (ROOT / name).read_bytes())
 
     # Follow README: manually install download prerequisites, then use the short command.
@@ -178,6 +198,15 @@ exec /usr/bin/bash "$@"
     resume(child)
     check('failed first issuance leaves no active domain or config',
           not Path('/etc/xray-cert/domain.txt').exists() and not CONFIG.exists())
+    check('fresh install failure stops and disables the new service and displays recovery advice',
+          not active() and run('systemctl', 'is-enabled', '--quiet', 'xray', check=False).returncode != 0
+          and '配置未完成' in child.before and '运行中' not in child.before)
+    # A pre-existing service must not be disabled on a failed retry.
+    run('systemctl', 'enable', 'xray')
+    retry = manager("""download() { printf 'exit 19\\n' > "$2"; }
+install_xray""", check_result=False, input='retry.example.test\n8443\n/ci\ny\n', capture_output=True)
+    check('pre-existing unit keeps its enabled state on failed retry',
+          retry.returncode == 19 and run('systemctl', 'is-enabled', '--quiet', 'xray', check=False).returncode == 0)
     child.sendline('1')
     child.expect_exact('请输入域名（已解析到本服务器）：')
     child.sendline('https://invalid/')
@@ -205,13 +234,15 @@ exec /usr/bin/bash "$@"
     expect_install(child, '安装阶段 [####] 已完成 4/4')
     expect_install(child, '安装/更新完成；证书续期回调已注册。')
     resume(child)
+    child.timeout = 60
     check('downloaded manager matches checkout', Path('/usr/local/bin/xy').read_bytes() == (ROOT / 'xy.sh').read_bytes())
     check('real Xray service active after first install', active())
     check('missing dependencies automatically installed', all(shutil.which(c) for c in ('curl', 'jq', 'openssl', 'socat', 'cron', 'flock', 'ss')))
     check('CA trust automatically installed', Path('/etc/ssl/certs/ca-certificates.crt').stat().st_size > 0)
     run('systemctl', 'is-enabled', 'xray')
     run('systemctl', 'is-active', 'cron')
-    check('independent renewal cron installed', Path('/etc/cron.d/xy-acme').is_file())
+    check('independent renewal cron installed', '17 3 * * * root /usr/local/bin/xy --renew-cron'
+          in Path('/etc/cron.d/xy-acme').read_text())
     admin = content()['inbounds'][0]['settings']['clients'][0]['id']
 
     # Input review is read-only: cancel, edit, and occupied-port recovery.
@@ -286,11 +317,29 @@ exec /usr/bin/bash "$@"
           [unquote(link.split('#', 1)[1]) for link in links] == ['admin', username] and
           all('@ci.example.test:8443?' in link and '&path=%2Fci#' in link for link in links) and
           any(line.endswith(username) for line in exports if '用户名' in line))
+    # Read-only export must work even while the core or a download tool is unavailable.
+    exports_only = manager('require_tools() { return 1; }\nlist_users', capture_output=True)
+    check('link export does not need installation tools', all(link in exports_only.stdout for link in links))
     before = content()
+    after_add = service_instance()
     child.sendline('1')
     expect_install(child, '安装/更新完成；证书续期回调已注册。')
     resume(child)
     check('update preserves every existing user and setting', content() == before)
+    check('same version after adding a user skips restart', after_add == service_instance())
+
+    child.sendline('3')
+    child.expect_exact('请输入要删除的用户名/邮箱：')
+    child.sendline(username)
+    child.expect_exact('[y/N]：')
+    manager('del_user', input=username + '\ny\n')
+    manager('add_user', input=username + '\n')
+    replacement = content()
+    child.sendline('y')
+    child.expect_exact('用户已被其他操作删除或替换')
+    resume(child)
+    check('stale deletion confirmation cannot delete a replacement UUID',
+          replacement != before and content() == replacement)
 
     child.sendline('3')
     child.expect_exact('请输入要删除的用户名/邮箱：')
@@ -300,6 +349,7 @@ exec /usr/bin/bash "$@"
     child.expect_exact('已删除用户：' + username)
     resume(child)
     check('delete user preserves original UUID', content()['inbounds'][0]['settings']['clients'] == [{'id': admin, 'email': 'admin'}])
+    check_reapply('delete user')
     child.sendline('3')
     child.expect_exact('请输入要删除的用户名/邮箱：')
     child.sendline('admin')
@@ -307,10 +357,13 @@ exec /usr/bin/bash "$@"
     child.sendline('y')
     child.expect_exact('至少需要保留一个用户。')
     resume(child)
+    before_restart = service_instance()
     child.sendline('6')
     child.expect_exact('Xray 服务已重启并正常运行。')
     resume(child)
     check('restart menu preserves settings and users', active() and content()['inbounds'][0]['settings']['clients'][0]['id'] == admin)
+    check('explicit restart always starts a new process', service_instance() != before_restart)
+    check_reapply('manual restart')
     before = (CONFIG.read_bytes(), digest(CERT), digest(KEY))
     child.sendline('7')
     child.expect_exact('请输入新域名（留空保留当前域名，仅更新证书）：')
@@ -416,6 +469,12 @@ install_xray'''
     manager(pinned_download + 'install_xray')
     check('identical update leaves Xray running without a restart', main_pid() == upgraded_pid)
 
+    manual = content()
+    manual['log']['loglevel'] = 'warning'
+    CONFIG.write_text(json.dumps(manual))
+    before_manual = service_instance()
+    manager(pinned_download + 'install_xray')
+    check('manual config change invalidates cached deployment', service_instance() != before_manual and active())
     before = CONFIG.read_bytes()
     Path('/tmp/invalid.json').write_text('{invalid')
     result = manager('lock\napply_config /tmp/invalid.json', check_result=False)
@@ -428,26 +487,69 @@ install_xray'''
     check('failed real service restart rolls back config and service', result.returncode != 0 and CONFIG.read_bytes() == before and active())
 
     old_cert = digest(CERT)
+    previous_instance = service_instance()
+    run('/usr/local/bin/xy', '--renew-cron', timeout=30)
+    check('unchanged certificate cron callback skips restart', service_instance() == previous_instance)
+    # Calling the callback without the inherited descriptor must fail promptly.
+    forged = run('/usr/local/bin/xy', '--renew-reload', 'ci.example.test', check=False,
+                 env=dict(os.environ, XY_CRON_LOCK='1'), timeout=10)
+    check('missing inherited cron lock rejected', forged.returncode != 0 and service_instance() == previous_instance)
     certificate()
-    shutil.copy(FIXTURE / 'fullchain.cer', '/etc/xray-cert/staging/ci.example.test/server.crt')
-    shutil.copy(FIXTURE / 'key.pem', '/etc/xray-cert/staging/ci.example.test/server.key')
-    run('/usr/local/bin/xy', '--renew-reload', 'ci.example.test')
-    check('renewal callback deploys matching new certificate', digest(CERT) != old_cert and active())
+    renewal_log = Path('/var/log/xy-acme.log')
+    renewal_log.write_bytes(b'x' * 1048576)
+    run('/usr/local/bin/xy', '--renew-cron', timeout=30)
+    check('large renewal log rotated', Path(str(renewal_log) + '.1').is_file())
+    check('locked cron and saved callback deploy matching new certificate',
+          digest(CERT) != old_cert and active() and service_instance() != previous_instance)
+    check_reapply('certificate renewal')
     good_cert, good_key = digest(CERT), digest(KEY)
-    certificate()  # use only the new key, yielding a mismatched pair
-    shutil.copy(FIXTURE / 'key.pem', '/etc/xray-cert/staging/ci.example.test/server.key')
-    result = run('/usr/local/bin/xy', '--renew-reload', 'ci.example.test', check=False)
-    check('mismatched certificate rejected without replacing active pair', result.returncode != 0 and digest(CERT) == good_cert and digest(KEY) == good_key and active())
+    previous_instance = service_instance()
+    certificate()
+    shutil.copy(CERT, FIXTURE / 'fullchain.cer')
+    result = run('/usr/local/bin/xy', '--renew-cron', check=False, timeout=30)
+    check('mismatched certificate rejected without replacing active pair',
+          result.returncode != 0 and digest(CERT) == good_cert and digest(KEY) == good_key
+          and service_instance() == previous_instance and active())
+    certificate()
+    run('/usr/local/bin/xy', '--renew-cron', timeout=30)
+    check('cron retries successfully after a failed deployment', digest(CERT) != good_cert and active())
+    previous_instance = service_instance()
+    result = manager('update_domain_cert', input='\nn\ny\n', capture_output=True)
+    check('same-domain update skips unchanged service',
+          '已跳过重启' in result.stdout and previous_instance == service_instance())
     proxy_test(admin)
 
 
     # Exercise domain/certificate operations against real Xray, with CA calls replaced.
-    certificate()  # repair deliberately mismatched fixture above
+    certificate()
     domain_file = Path('/etc/xray-cert/domain.txt')
     baseline = (CONFIG.read_bytes(), domain_file.read_bytes(), digest(CERT), digest(KEY))
     result = manager('update_domain_cert', check_result=False, input='missing.example.test\ny\n')
     check('failed certificate issuance preserves live state', result.returncode != 0 and
           baseline == (CONFIG.read_bytes(), domain_file.read_bytes(), digest(CERT), digest(KEY)) and active())
+
+    # A dedicated tool can coexist with a legacy domain managed by root's ACME.
+    shared_home = Path('/root/.acme.sh')
+    shared_home.mkdir(exist_ok=True)
+    shutil.copy(FIXTURE.parent / 'acme.sh', shared_home / 'acme.sh')
+    shared_domain = shared_home / FIXTURE.name
+    FIXTURE.rename(shared_domain)
+    result = manager('update_domain_cert', check_result=False, input='new.example.test\ny\n')
+    new_dir = FIXTURE.parent / 'new.example.test_ecc'
+    check('failed target only retires its own new renewal and retains legacy source',
+          result.returncode != 0 and (new_dir / 'new.example.test.conf.removed').is_file()
+          and not (new_dir / 'new.example.test.conf').exists()
+          and (shared_domain / 'ci.example.test.conf').is_file() and active())
+    selected = manager('DOMAIN=ci.example.test\nselect_acme\nprintf "%s" "$ACME_BASE"', capture_output=True)
+    check('dedicated executable does not hide shared ACME domain', selected.stdout == str(shared_home))
+    shared_domain.rename(FIXTURE)
+    shared_domain.mkdir()
+    (shared_domain / 'ci.example.test.conf').touch()
+    duplicate = manager('DOMAIN=ci.example.test\nselect_acme', check_result=False, capture_output=True)
+    check('ambiguous domain ownership rejected without changing files', duplicate.returncode != 0 and
+          baseline == (CONFIG.read_bytes(), domain_file.read_bytes(), digest(CERT), digest(KEY)))
+    (shared_domain / 'ci.example.test.conf').unlink()
+    shared_domain.rmdir()
 
     certificate('wrong.example.test')
     shutil.copy(FIXTURE / 'fullchain.cer', FIXTURE.parent / 'wrong.example.test_ecc/fullchain.cer')
@@ -455,8 +557,13 @@ install_xray'''
     result = manager('update_domain_cert', check_result=False, input='wrong.example.test\ny\n')
     check('wrong-domain certificate rejected without changing live state', result.returncode != 0 and
           baseline == (CONFIG.read_bytes(), domain_file.read_bytes(), digest(CERT), digest(KEY)) and active())
+    check('pre-existing target renewal survives failed switch',
+          (FIXTURE.parent / 'wrong.example.test_ecc/wrong.example.test.conf').is_file())
 
     certificate('next.example.test')
+    target_conf = FIXTURE.parent / 'next.example.test_ecc/next.example.test.conf'
+    archived_conf = Path(str(target_conf) + '.removed')
+    target_conf.rename(archived_conf)
     # Inject failure only in the first restart; rollback must really restart Xray.
     rollback_code = """eval "$(declare -f healthy_restart | sed '1s/healthy_restart/real_restart/')"
 healthy_restart() {
@@ -467,6 +574,8 @@ update_domain_cert"""
     result = manager(rollback_code, check_result=False, input='next.example.test\ny\n')
     check('failed domain deployment restores domain/config/certificates/service', result.returncode != 0 and
           baseline == (CONFIG.read_bytes(), domain_file.read_bytes(), digest(CERT), digest(KEY)) and active())
+    check('failed activation retires a restored renewal without removing its archive',
+          not target_conf.exists() and archived_conf.exists() and (FIXTURE / 'ci.example.test.conf').exists())
 
     child = spawn('/usr/local/bin/xy')
     child.expect_exact(MENU)
@@ -488,6 +597,7 @@ update_domain_cert"""
     child.sendline('8')
     close(child)
     proxy_test(admin, 'next.example.test')
+    check_reapply('domain switch')
     current_cert = digest(CERT)
     run('/usr/local/bin/xy', '--renew-reload', 'ci.example.test')
     check('old domain callback cannot replace new certificate', digest(CERT) == current_cert and active())
@@ -592,9 +702,19 @@ update_domain_cert"""
     child.sendline('5')
     child.expect_exact('确定彻底卸载？[y/N]：')
     child.sendline('y')
-    child.expect_exact('卸载完成。')
+    manager('add_user', input='last-minute-change\n')
+    child.sendline('y')
+    child.expect_exact('域名或配置已变化')
+    resume(child)
+    check('stale uninstall confirmation preserves changed deployment',
+          active() and CONFIG.is_file() and CERT.is_file())
+    child.sendline('5')
+    child.expect_exact('确定彻底卸载？[y/N]：')
+    child.sendline('y')
     close(child)
-    check('uninstall removes manager/config/cert/cron', all(not p.exists() for p in (CONFIG, CERT, KEY, Path('/usr/local/bin/xy'), Path('/etc/cron.d/xy-acme'))))
+    check('uninstall removes manager/config/cert/cron/logs', all(not p.exists() for p in (
+        CONFIG, CERT, KEY, Path('/usr/local/bin/xy'), Path('/etc/cron.d/xy-acme'),
+        Path('/var/log/xy-acme.log.1'), Path('/run/xy/deployed.sha'))))
     check('uninstall preserves shared ACME directory', shared.read_text() == 'must survive')
     print('ALL INTEGRATION CHECKS PASSED. Public ACME issuance was NOT tested.', flush=True)
 

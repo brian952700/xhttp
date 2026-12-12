@@ -51,15 +51,29 @@ jobs:
     timeout-minutes: 2
     continue-on-error: true
     steps:
-      - name: Check public release endpoint and record rate-limit headers
+      - name: Check both public release endpoints and record rate-limit headers
         run: |
-          status=$(curl -sS --connect-timeout 10 --max-time 30 \
-            -D /tmp/xray-release.headers -o /tmp/xray-release.json -w '%{http_code}' \
-            https://api.github.com/repos/XTLS/Xray-core/releases/latest)
-          printf 'GitHub HTTP status: %s\n' "$status"
-          grep -Ei '^(x-ratelimit-|retry-after:|x-github-request-id:)' /tmp/xray-release.headers || true
-          if [[ "$status" != 200 ]]; then
-            jq -r '.message // empty' /tmp/xray-release.json || true
-            exit 1
-          fi
-          jq -er '.tag_name | select(type == "string" and length > 0)' /tmp/xray-release.json
+          failed=0
+          for endpoint in releases/latest releases; do
+            printf '\nGET /repos/XTLS/Xray-core/%s\n' "$endpoint"
+            if ! status=$(curl -sS --connect-timeout 10 --max-time 30 \
+              -D /tmp/xray-release.headers -o /tmp/xray-release.json -w '%{http_code}' \
+              "https://api.github.com/repos/XTLS/Xray-core/$endpoint"); then
+              echo "Transport failure ($status)"
+              failed=1
+              continue
+            fi
+            printf 'GitHub HTTP status: %s\n' "$status"
+            grep -Ei '^(x-ratelimit-|retry-after:|x-github-request-id:)' /tmp/xray-release.headers || true
+            if [[ "$status" != 200 ]]; then
+              jq -r '.message // empty' /tmp/xray-release.json || true
+              failed=1
+              continue
+            fi
+            if [[ "$endpoint" == releases ]]; then
+              jq -er '.[0].tag_name | select(type == "string" and length > 0)' /tmp/xray-release.json || failed=1
+            else
+              jq -er '.tag_name | select(type == "string" and length > 0)' /tmp/xray-release.json || failed=1
+            fi
+          done
+          exit "$failed"
