@@ -56,9 +56,13 @@ def service_instance():
 
 def check_reapply(label):
     instance = service_instance()
-    # Simulate the upstream installer's successful "already current" return.
-    manager("""download() { printf 'exit 0\\n' > "$2"; }
-install_xray""")
+    result = manager("""download() { echo unexpected-download >&2; return 71; }
+cp() {
+    if [[ $* == *'/previous/'* ]]; then echo unexpected-backup >&2; return 72; fi
+    command cp "$@"
+}
+install_xray""", capture_output=True)
+    check(label + ': skips core download and backup', '跳过核心下载和备份' in result.stdout)
     check(label + ': unchanged update keeps the same process', active() and service_instance() == instance)
 
 
@@ -151,43 +155,43 @@ def main():
     shutil.copy(ROOT / 'tests/acme-fixture.sh', FIXTURE.parent / 'acme.sh')
     (FIXTURE.parent / 'acme.sh').chmod(0o755)
 
-    # Verify anonymous public URLs and ensure this run tests this checkout.
-    for name in ('install.sh', 'xy.sh'):
-        downloaded = Path('/tmp') / ('public-' + name)
-        for attempt in range(5):
-            run('curl', '-fsSL', '--retry', '3', '--connect-timeout', '10', '--max-time', '30',
-                RAW + name, '-o', str(downloaded))
-            if downloaded.read_bytes() == (ROOT / name).read_bytes():
-                break
-            if attempt < 4:
-                print('Waiting for GitHub Raw to serve this checkout:', name, flush=True)
-                time.sleep(10)
-        check('public URL exact checkout: ' + name, downloaded.read_bytes() == (ROOT / name).read_bytes())
-
-    # Follow README: manually install download prerequisites, then use the short command.
+    # The main job checks the public bytes before running the actual README command.
+    # Preflight uses the checked-out files without touching production download URLs.
+    entry = ROOT / 'install.sh'
     bootstrap = (ROOT / 'README.md').read_text().split('```bash\n', 1)[1].split('\n```', 1)[0]
+    if os.environ['TEST_PUBLIC'] == '0':
+        local = entry.read_text().replace(RAW + 'xy.sh', (ROOT / 'xy.sh').as_uri())
+        local = local.replace("--proto '=https'", "--proto '=file'")
+        entry = Path('/tmp/xy-local-install.sh')
+        entry.write_text(local)
+        entry.chmod(0o644)
+        bootstrap = 'set -o pipefail; cat /tmp/xy-local-install.sh | bash'
     run('apt-get', 'purge', '-y', 'curl', 'ca-certificates')
     Path('/etc/ssl/certs/ca-certificates.crt').unlink(missing_ok=True)
     check('minimal system has no curl/jq/socat/cron', all(shutil.which(c) is None for c in ('curl', 'jq', 'socat', 'cron')))
     run('apt-get', 'update')
     run('apt-get', 'install', '-y', 'curl', 'ca-certificates', env=dict(os.environ, DEBIAN_FRONTEND='noninteractive'))
-    # Keep the public bootstrap and upstream installer, while pinning release
-    # selection inside this disposable container.
-    bash_wrapper = Path('/usr/local/bin/bash')
-    with bash_wrapper.open('x') as wrapper:
-        wrapper.write("""#!/usr/bin/bash
-if [[ $# -ge 2 && ${1##*/} == install-release.sh && ${2:-} == install ]]; then
-    for option in "$@"; do
-        if [[ $option == --version ]]; then exec /usr/bin/bash "$@"; fi
+    # Pin only the GitHub release response. All other requests still use real curl.
+    curl_wrapper = Path('/usr/local/bin/curl')
+    with curl_wrapper.open('x') as wrapper:
+        wrapper.write("""#!/bin/bash
+if [[ ${!#} == https://api.github.com/repos/XTLS/Xray-core/releases/latest ]]; then
+    while (( $# )); do
+        if [[ $1 == -o ]]; then
+            printf '%s\\n' '{"tag_name":"v26.11.9","draft":false,"prerelease":false}' > "$2" || exit 1
+            printf 200
+            exit 0
+        fi
+        shift
     done
-    exec /usr/bin/bash "$@" --version v26.11.9
+    exit 22
 fi
-exec /usr/bin/bash "$@"
+exec /usr/bin/curl "$@"
 """)
-    bash_wrapper.chmod(0o755)
+    curl_wrapper.chmod(0o755)
     child = spawn('bash', ['-c', bootstrap])
     child.expect_exact('请输入域名（已解析到本服务器）：')
-    child.sendline('missing.example.test')
+    child.sendline('new.example.test')
     child.expect_exact('监听端口 [443]：')
     child.sendline('8443')
     child.expect_exact('xHTTP 路径 [/]：')
@@ -201,6 +205,9 @@ exec /usr/bin/bash "$@"
     check('fresh install failure stops and disables the new service and displays recovery advice',
           not active() and run('systemctl', 'is-enabled', '--quiet', 'xray', check=False).returncode != 0
           and '配置未完成' in child.before and '运行中' not in child.before)
+    failed_first = FIXTURE.parent / 'new.example.test_ecc/new.example.test.conf'
+    check('failed first issue also retires the new renewal task',
+          not failed_first.exists() and Path(str(failed_first) + '.removed').exists())
     # A pre-existing service must not be disabled on a failed retry.
     run('systemctl', 'enable', 'xray')
     retry = manager("""download() { printf 'exit 19\\n' > "$2"; }
@@ -271,7 +278,7 @@ dependencies""")
     check('a listener owned by another PID is not accepted', owner.returncode != 0)
 
     # Presentation checks use real PTYs; links must stay identical when copied.
-    plain = manager('print_link admin ' + admin, capture_output=True).stdout
+    plain = manager('list_users', capture_output=True).stdout
     check('redirected node output has no ANSI codes', '\x1b' not in plain)
     link = next(line for line in plain.splitlines() if line.startswith('vless://'))
     check('exported link omits explicit SNI', '&sni=' not in link.split('#', 1)[0] and '?sni=' not in link.split('#', 1)[0])
@@ -289,15 +296,16 @@ dependencies""")
         terminal.close()
         return output, terminal.exitstatus
 
-    colored, rc = terminal_output('print_link admin ' + admin)
+    colored, rc = terminal_output('list_users')
     check('TTY colors link green without altering URI', rc == 0 and
           '\x1b[32m' + link + '\x1b[0m' in colored)
     for extra in ({'NO_COLOR': ''}, {'TERM': 'dumb'}):
-        output, rc = terminal_output('print_link admin ' + admin, extra)
+        output, rc = terminal_output('list_users', extra)
         check('NO_COLOR/TERM=dumb produces clean copyable link', rc == 0 and
               '\x1b' not in output and link in output)
     menu, rc = terminal_output('show_menu')
     check('menu displays live status/domain and exit last', rc == 0 and '运行中' in menu and
+          '\x1b[36mXHTTP 节点管理\x1b[0m' in menu and
           '\x1b[35mci.example.test\x1b[0m' in menu and menu.index('7. 更新域名及证书') < menu.index('8. 退出') and
           '\x1b[2J' not in menu)
     hidden, rc = terminal_output("run_logged bash -c 'echo routine-detail'")
@@ -310,12 +318,34 @@ dependencies""")
     live, rc = terminal_output("show_install_output=yes; run_logged bash -c 'echo install-detail'")
     check('install mode displays command output by default', rc == 0 and 'install-detail' in live)
 
+    instance = service_instance()
+    domain_file = CERT.parent / 'domain.txt'
+    original = domain_file.read_bytes()
+    domain_file.unlink()
+    bad = manager('add_user', input='no-domain\n', check_result=False, capture_output=True)
+    check('missing domain aborts before adding a user or restarting',
+          bad.returncode != 0 and '缺少域名记录' in bad.stderr and '已添加用户' not in bad.stdout
+          and CONFIG.read_bytes() == baseline[0] and service_instance() == instance)
+    domain_file.write_bytes(original)
+    domain_file.chmod(0o600)
+    bad = manager("collect_links() { return 28; }\nadd_user", input='rejected\n',
+                  check_result=False, capture_output=True)
+    check('link generation error leaves configuration and process untouched',
+          bad.returncode == 28 and CONFIG.read_bytes() == baseline[0] and service_instance() == instance)
+    released = manager("""render_links() { flock -n /run/xy/manager.lock true || exit 47; }
+list_users""")
+    check('read lock released before printing', released.returncode == 0)
+    def cert_inodes():
+        return [p.stat().st_ino for p in (CERT, KEY, domain_file)]
+    inodes = cert_inodes()
+
     username = 'ci "quoted" \\ user #&中文'
     child.sendline('2')
     child.expect_exact('请输入新用户名/邮箱：')
     child.sendline(username)
     child.expect_exact('已添加用户：' + username)
     resume(child)
+    check('adding a user does not replace the certificate files', cert_inodes() == inodes)
     check('special-character user safely added', any(c['email'] == username for c in content()['inbounds'][0]['settings']['clients']))
     exports = manager('list_users', capture_output=True).stdout.splitlines()
     links = [line for line in exports if line.startswith('vless://')]
@@ -355,6 +385,7 @@ dependencies""")
     child.expect_exact('已删除用户：' + username)
     resume(child)
     check('delete user preserves original UUID', content()['inbounds'][0]['settings']['clients'] == [{'id': admin, 'email': 'admin'}])
+    check('deleting a user leaves certificate and domain inodes alone', cert_inodes() == inodes)
     check_reapply('delete user')
     child.sendline('3')
     child.expect_exact('请输入要删除的用户名/邮箱：')
@@ -436,11 +467,9 @@ dependencies""")
 
     previous = snapshot()
     marker = Path('/tmp/xy-ci-failed-activation')
-    pinned_installer = Path('/tmp/xy-ci-upgrade-installer')
-    pinned_installer.write_text('#!/usr/bin/env bash\nexec bash /tmp/xy-ci-upstream.sh "$@" --version v26.11.9\n')
     pinned_download = '''download() {
     if [[ $1 == "$INSTALL_URL" ]]; then
-        cp /tmp/xy-ci-upgrade-installer "$2"
+        cp /tmp/xy-ci-upstream.sh "$2"
     else
         curl -fsSL "$1" -o "$2"
     fi
@@ -474,6 +503,31 @@ install_xray'''
     upgraded_pid = main_pid()
     manager(pinned_download + 'install_xray')
     check('identical update leaves Xray running without a restart', main_pid() == upgraded_pid)
+
+    old_instance = service_instance()
+    old_files = [(p.stat().st_ino, digest(p)) for p in tracked]
+    http_failure = """curl() {
+    while (( $# )); do
+        if [[ $1 == -o ]]; then printf '%s' '{"message":"API rate limit exceeded"}' > "$2"; break; fi
+        shift
+    done
+    printf 403
+}
+install_xray"""
+    refused = manager(http_failure, check_result=False, capture_output=True)
+    check('rate limit during version lookup is distinguished and leaves files alone',
+          refused.returncode != 0 and '请求受限' in refused.stderr and service_instance() == old_instance and
+          [(p.stat().st_ino, digest(p)) for p in tracked] == old_files)
+    no_write = """latest_release() { echo v88.2.1; }
+download() { printf 'exit 17\\n' > "$2"; }
+install_xray"""
+    failed = manager(no_write, check_result=False, capture_output=True)
+    check('failure before upstream writes preserves inode, permissions and service',
+          failed.returncode == 17 and service_instance() == old_instance and
+          [(p.stat().st_ino, digest(p)) for p in tracked] == old_files)
+    check_reapply('retry after installer failure')
+    manager("latest_release() { echo v26.10.31; }\ndownload() { return 87; }\ninstall_xray")
+    check('older latest release never downgrades the running core', old_instance == service_instance())
 
     manual = content()
     manual['log']['loglevel'] = 'warning'
@@ -526,6 +580,15 @@ install_xray'''
           and previous_instance == service_instance())
     proxy_test(admin)
 
+    run('systemctl', 'stop', 'xray')
+    certificate()
+    run('/usr/local/bin/xy', '--renew-cron', timeout=30)
+    check('automatic renewal installs valid files while a stopped node remains stopped',
+          not active() and digest(CERT) == digest(FIXTURE / 'fullchain.cer')
+          and not Path('/run/xy/deployed.sha').exists())
+    manager('restart_xray')
+    proxy_test(admin)
+
 
     # Exercise domain/certificate operations against real Xray, with CA calls replaced.
     certificate()
@@ -558,14 +621,27 @@ install_xray'''
     (shared_domain / 'ci.example.test.conf').unlink()
     shared_domain.rmdir()
 
+    certificate('foreign.example.test')
+    foreign = FIXTURE.parent / 'foreign.example.test_ecc/foreign.example.test.conf'
+    foreign.write_text("Le_RealKeyPath='/etc/another-service/key.pem'\nLe_ReloadCmd='reload-other'\n")
+    old_foreign = digest(foreign)
+    result = manager('update_domain_cert', check_result=False, input='foreign.example.test\ny\n', capture_output=True)
+    check('foreign certificate deployment is never taken over', result.returncode != 0 and
+          '未接管' in result.stderr and digest(foreign) == old_foreign and active())
+
     certificate('wrong.example.test')
+    wrong_conf = FIXTURE.parent / 'wrong.example.test_ecc/wrong.example.test.conf'
+    binding = ("Le_RealKeyPath='/etc/xray-cert/server.key'\nLe_RealFullChainPath='/etc/xray-cert/server.crt'\n"
+               "Le_ReloadCmd='__ACME_BASE64__START_c3lzdGVtY3RsIHJlc3RhcnQgeHJheQ==__ACME_BASE64__END_'\n"
+               "Le_InstallCertSuccessTime='1'\n")
+    wrong_conf.write_text(binding)
     shutil.copy(FIXTURE / 'fullchain.cer', FIXTURE.parent / 'wrong.example.test_ecc/fullchain.cer')
     shutil.copy(FIXTURE / 'key.pem', FIXTURE.parent / 'wrong.example.test_ecc/key.pem')
     result = manager('update_domain_cert', check_result=False, input='wrong.example.test\ny\n')
     check('wrong-domain certificate rejected without changing live state', result.returncode != 0 and
           baseline == (CONFIG.read_bytes(), domain_file.read_bytes(), digest(CERT), digest(KEY)) and active())
-    check('pre-existing target renewal survives failed switch',
-          (FIXTURE.parent / 'wrong.example.test_ecc/wrong.example.test.conf').is_file())
+    check('failed switch restores only prior deployment fields and preserves new metadata',
+          sorted(wrong_conf.read_text().splitlines()) == sorted(binding.splitlines() + ["Le_Other='new'"]))
 
     certificate('next.example.test')
     target_conf = FIXTURE.parent / 'next.example.test_ecc/next.example.test.conf'
@@ -693,8 +769,11 @@ update_domain_cert"""
     sudoers.chmod(0o440)
     before = CONFIG.read_bytes()
     previous_inode = Path('/usr/local/bin/xy').stat().st_ino
+    curl_wrapper.unlink()
     run('apt-get', 'remove', '-y', 'curl')
-    child = spawn('runuser', ['-u', 'ciuser', '--', 'bash', str(ROOT / 'install.sh')])
+    manager('restart_xray')
+    check('manual restart works without curl', active() and not shutil.which('curl'))
+    child = spawn('runuser', ['-u', 'ciuser', '--', 'bash', str(entry)])
     child.expect_exact(MENU)
     child.sendline('8')
     close(child)

@@ -27,7 +27,7 @@ case $mode in
         [[ -f $dir/$domain.conf ]]
         install -m 0600 "$dir/key.pem" "/etc/xray-cert/staging/$domain/server.key"
         install -m 0600 "$dir/fullchain.cer" "/etc/xray-cert/staging/$domain/server.crt"
-        reload=$(<"$dir/reload")
+        reload=$(sed -n "s/^Le_ReloadCmd='\\(.*\\)'$/\\1/p" "$dir/$domain.conf")
         [[ $reload == "/usr/local/bin/xy --renew-reload $domain" ]]
         bash -c "$reload";;
     --remove) mv -- "$home/${domain}_ecc/$domain.conf" "$home/${domain}_ecc/$domain.conf.removed";;
@@ -45,7 +45,11 @@ case $mode in
     --install-cert)
         install -m 0600 "$home/${domain}_ecc/key.pem" "$key"
         install -m 0600 "$home/${domain}_ecc/fullchain.cer" "$cert"
-        printf '%s\n' "$reload" > "$home/${domain}_ecc/reload"
+        conf=$home/${domain}_ecc/$domain.conf
+        sed -i -E '/^Le_(RealKeyPath|RealFullChainPath|ReloadCmd|InstallCertSuccessTime)=/d' "$conf"
+        printf "Le_RealKeyPath='%s'\nLe_RealFullChainPath='%s'\nLe_ReloadCmd='%s'\nLe_InstallCertSuccessTime='5'\n" \
+            "$key" "$cert" "$reload" >> "$conf"
+        if [[ $domain == wrong.example.test ]]; then printf "Le_Other='new'\n" >> "$conf"; fi
         bash -c "$reload";;
     *) exit 1;;
 esac

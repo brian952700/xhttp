@@ -1,13 +1,37 @@
 name: Debian 12 and 13 installation validation
 on:
   push:
-    branches: [main]
+    branches: [main, preflight]
     paths: ['xy.sh', 'install.sh', 'tests/**', '.github/workflows/debian13.yml']
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
+  public-download:
+    name: Verify public installer and manager
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Wait for public URLs to serve exactly this commit
+        run: |
+          for file in install.sh xy.sh; do
+            for attempt in {1..12}; do
+              curl -fsSL --connect-timeout 10 --max-time 30 --retry 2 \
+                "https://raw.githubusercontent.com/brian952700/xhttp/main/$file" -o "/tmp/$file"
+              if cmp -s "/tmp/$file" "$file"; then break; fi
+              echo "Waiting for GitHub Raw ($file, attempt $attempt)"
+              sleep 10
+            done
+            cmp "/tmp/$file" "$file"
+          done
   integration:
+    needs: public-download
+    if: >-
+      !cancelled() && (needs.public-download.result == 'success' || needs.public-download.result == 'skipped')
     name: Debian ${{ matrix.debian }} integration
     strategy:
       fail-fast: false
@@ -34,7 +58,10 @@ jobs:
           docker logs xy-ci
           exit 1
       - name: Install, manage, connect, renew, rollback, and uninstall
-        run: docker exec -e EXPECTED_DEBIAN_VERSION=${{ matrix.debian }} xy-ci python3 -u /workspace/tests/integration.py
+        run: |
+          docker exec -e EXPECTED_DEBIAN_VERSION=${{ matrix.debian }} \
+            -e TEST_PUBLIC=${{ github.ref == 'refs/heads/main' && '1' || '0' }} \
+            xy-ci python3 -u /workspace/tests/integration.py
       - name: Diagnostics
         if: failure()
         run: |

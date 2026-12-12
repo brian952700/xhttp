@@ -20,6 +20,7 @@ STAMP=/run/xy/deployed.sha
 DEPLOY_FILES=(/usr/local/bin/xray /usr/local/share/xray/{geoip,geosite}.dat
               "$CONFIG" "$CERT" "$KEY" "$DOMAIN_FILE")
 INSTALL_URL=https://raw.githubusercontent.com/XTLS/Xray-install/main/install-release.sh
+RELEASE_URL=https://api.github.com/repos/XTLS/Xray-core/releases/latest
 
 # 非终端、NO_COLOR 或 TERM=dumb 时禁用颜色。
 color_enabled() { [[ -t 1 && ! ${NO_COLOR+x} && ${TERM:-dumb} != dumb ]]; }
@@ -44,7 +45,7 @@ pause() {
     printf '\n'
 }
 section() {
-    local render_color=no output
+    local render_color=${render_color:-no} output
     if color_enabled; then render_color=yes; fi
     output=$(
         printf '\n  '; paint 36 "$*"
@@ -72,7 +73,8 @@ field() {
     case $1 in
         用户名) gap='      ';;
         TLS) gap='         ';;
-        监听端口|当前域名|目标域名|服务状态) gap='    ';;
+        监听端口|当前域名|目标域名|服务状态|域名证书) gap='    ';;
+        'Xray 核心') gap='   ';;
     esac
     printf '  %s%s' "$1" "$gap"; paint "$3" "$2"; printf '\n'
 }
@@ -103,8 +105,12 @@ run_logged() (
 )
 show_menu() {
     local state domain='尚未配置' tone=33
-    if [[ ! -s $CONFIG || ! -s $DOMAIN_FILE ]]; then
+    if [[ ! -f $CONFIG ]]; then
         state='配置未完成 · 请选择 1 重试'
+    elif [[ ! -s $CONFIG ]]; then
+        state='配置文件为空 · 请先恢复备份'
+    elif [[ ! -s $DOMAIN_FILE ]]; then
+        state='缺少域名记录 · 请先恢复 domain.txt'
     else
         state=$(systemctl is-active xray 2>/dev/null) || :
         case $state in
@@ -200,9 +206,17 @@ dependencies() {
 
 require_tools() {
     local c
-    for c in jq openssl flock runuser ss curl xray; do
+    for c in jq flock runuser ss xray "$@"; do
         command -v "$c" >/dev/null || die "缺少 $c，请先选择菜单 1 安装/更新。"
     done
+}
+
+read_domain() {
+    [[ -s $DOMAIN_FILE ]] || die "缺少域名记录，请先恢复 $DOMAIN_FILE。"
+    local d
+    d=$(<"$DOMAIN_FILE")
+    domain_valid "$d" || die "保存的域名无效，请检查 $DOMAIN_FILE。"
+    printf '%s' "$d"
 }
 
 identity() {
@@ -233,7 +247,8 @@ directories() {
 }
 
 managed_config() {
-    [[ -s $CONFIG ]] || die '没有配置，请先安装。'
+    [[ -f $CONFIG ]] || die '没有配置，请先安装。'
+    [[ -s $CONFIG ]] || die "配置文件为空，请从备份恢复 $CONFIG，已保留原文件。"
     jq -e --arg cert "$CERT" --arg key "$KEY" '
         (.inbounds | length) == 1 and
         .inbounds[0].protocol == "vless" and
@@ -306,6 +321,10 @@ atomic_copy() {
 apply_config() (
     set -e
     local candidate=$1 with_cert=${2:-no} new_domain=${3:-} defer_service_restore=${4:-no} host_check backup armed=0 was_active=0 failed=0 f
+    local keep_stopped=${5:-no}
+    local -a changed=("$CONFIG")
+    if [[ $with_cert == yes ]]; then changed+=("$CERT" "$KEY"); fi
+    if [[ -n $new_domain ]]; then changed+=("$DOMAIN_FILE"); fi
     identity
     backup=$(mktemp -d "$XRAY_DIR/.xy-backup.XXXXXX")
     systemctl is-active --quiet xray && was_active=1
@@ -314,9 +333,9 @@ apply_config() (
         trap - EXIT
         trap '' HUP INT TERM
         if (( armed )); then
-            for f in config.json server.crt server.key domain.txt; do
-                local target
-                case $f in config.json) target=$CONFIG;; server.crt) target=$CERT;; server.key) target=$KEY;; domain.txt) target=$DOMAIN_FILE;; esac
+            local target
+            for target in "${changed[@]}"; do
+                f=${target##*/}
                 if [[ -f $backup/$f ]]; then
                     atomic_copy "$backup/$f" "$target" || failed=1
                 elif [[ -f $backup/$f.absent ]]; then
@@ -367,9 +386,9 @@ apply_config() (
         test_config "$backup/new.json"
     fi
 
-    for f in "$CONFIG" "$CERT" "$KEY" "$DOMAIN_FILE"; do
-        if [[ -e $f ]]; then cp -p -- "$f" "$backup/$(basename "$f")";
-        else touch "$backup/$(basename "$f").absent"; fi
+    for f in "${changed[@]}"; do
+        if [[ -e $f ]]; then cp -p -- "$f" "$backup/${f##*/}"
+        else touch "$backup/${f##*/}.absent"; fi
     done
     armed=1
     if [[ $with_cert == yes ]]; then
@@ -388,9 +407,15 @@ apply_config() (
         chmod 0600 "$backup/new.domain"
         atomic_copy "$backup/new.domain" "$DOMAIN_FILE"
     fi
-    healthy_restart
-    armed=0
-    record_deployment
+    if [[ $keep_stopped == yes ]] && (( ! was_active )); then
+        rm -f -- "$STAMP"
+        armed=0
+        say '证书已部署，保留服务的停止状态。'
+    else
+        healthy_restart
+        armed=0
+        record_deployment
+    fi
 )
 
 # 按域名查找续期配置。有效配置优先，避免创建专用目录后丢失旧证书来源。
@@ -417,9 +442,89 @@ select_acme() {
     [[ $ACME_BASE == "$ACME_HOME" || -x $ACME ]] || die '找不到原共享 ACME 工具，请检查 /root/.acme.sh。'
 }
 
+# 只读取部署字段，不执行 ACME 配置。无法确认归属的站点不能自动接管。
+binding_fields='^Le_(Real(Cert|CACert|Key|FullChain)Path|ReloadCmd|InstallCertSuccessTime(Str)?)='
+check_binding() {
+    local file=$1 key value hook= managed_path=no
+    [[ -f $file && ! -L $file && $(readlink -f -- "$file") == "$file" ]] || return 1
+    while IFS='=' read -r key value || [[ -n $key ]]; do
+        case $key in
+            Le_RealCertPath|Le_RealCACertPath|Le_RealKeyPath|Le_RealFullChainPath|Le_ReloadCmd) ;;
+            *) continue;;
+        esac
+        if [[ $value == \'*\' ]]; then value=${value:1:-1}; fi
+        [[ -n $value ]] || continue
+        if [[ $key == Le_ReloadCmd ]]; then
+            if [[ $value == __ACME_BASE64__START_*__ACME_BASE64__END_ ]]; then
+                value=${value#__ACME_BASE64__START_}
+                value=$(printf '%s' "${value%__ACME_BASE64__END_}" | base64 -d) || return 1
+            fi
+            hook=$value
+            case $hook in
+                "$SCRIPT --renew-reload $DOMAIN"|"$SCRIPT --renew-reload") ;;
+                'systemctl restart xray'|'systemctl restart xray.service'|'service xray restart') ;;
+                *) return 1;;
+            esac
+        else
+            case $value in
+                "$CERT"|"$KEY"|"$CERT_DIR/staging/server.crt"|"$CERT_DIR/staging/server.key"|"$CERT_DIR/staging/$DOMAIN/server.crt"|"$CERT_DIR/staging/$DOMAIN/server.key") managed_path=yes;;
+                *) return 1;;
+            esac
+        fi
+    done < "$file"
+    [[ -z $hook || $managed_path == yes || $hook == "$SCRIPT --renew-reload $DOMAIN" ]]
+}
+
+save_binding() {
+    local conf=$1
+    if [[ -f $conf ]]; then
+        check_binding "$conf" || die "证书部署路径或回调归属不明，未接管 $DOMAIN。"
+        awk -v re="$binding_fields" '$0 ~ re' "$conf" > "$work/binding.${#saved_bindings[@]}"
+        saved_bindings+=("$conf")
+    elif [[ -f $conf.removed ]]; then
+        check_binding "$conf.removed" || die "已停用的 $DOMAIN 证书归属不明，未恢复。"
+    fi
+}
+
+restore_binding() {
+    local conf=$1 fields=$2 tmp
+    [[ -f $conf && ! -L $conf && $(readlink -f -- "$conf") == "$conf" ]] || return 1
+    if awk -v re="$binding_fields" '$0 ~ re' "$conf" | cmp -s - "$fields"; then return 0; fi
+    tmp=$(mktemp "$conf.xy.XXXXXX") || return 1
+    # 仅还原安装路径、回调和部署时间，保留刚续期的有效期和签发记录。
+    if awk -v re="$binding_fields" '$0 !~ re' "$conf" > "$tmp" &&
+       cat "$fields" >> "$tmp" && chown --reference="$conf" "$tmp" &&
+       chmod --reference="$conf" "$tmp" && mv -fT -- "$tmp" "$conf"; then
+        return 0
+    fi
+    rm -f -- "$tmp"
+    return 1
+}
+
+rollback_bindings() {
+    local i failed=0
+    for i in "${!saved_bindings[@]}"; do
+        restore_binding "${saved_bindings[i]}" "$work/binding.$i" || failed=1
+    done
+    if [[ -n $pending_conf && -f $pending_conf && ! -L $pending_conf ]]; then
+        if "$ACME" --home "$ACME_BASE" --remove -d "$DOMAIN" "${ECC[@]}" >/dev/null; then
+            say "已撤回本次新增的 $DOMAIN 续期任务，保留证书存档。" >&2
+        else
+            warn "未能停止 $DOMAIN 的续期任务，请核对 ACME 日志。" >&2
+            failed=1
+        fi
+    fi
+    if (( failed )); then
+        error "续期设置未能完全恢复，备份保留于 $work。" >&2
+        return 1
+    fi
+}
+
 prepare_certificate() {
     select_acme
-    local rc acme_cert_dir
+    local rc acme_cert_dir=$ACME_BASE/$DOMAIN
+    if (( ${#ECC[@]} )); then acme_cert_dir+=_ecc; fi
+    save_binding "$acme_cert_dir/$DOMAIN.conf"
     if [[ ! -f $ACME ]]; then
         install -d -m 0700 "$ACME_HOME"
         download https://raw.githubusercontent.com/acmesh-official/acme.sh/master/acme.sh "$work/acme.sh"
@@ -431,7 +536,10 @@ prepare_certificate() {
         # 单独的 cron 文件，避免 acme.sh 管理 root crontab 时影响其他安装。
         printf '%s\n' 'SHELL=/bin/sh' 'PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin' \
             '17 3 * * * root /usr/local/bin/xy --renew-cron >>/var/log/xy-acme.log 2>&1' > "$work/xy-acme"
-        install -o root -g root -m 0644 "$work/xy-acme" /etc/cron.d/xy-acme
+        if ! cmp -s "$work/xy-acme" /etc/cron.d/xy-acme ||
+           [[ $(stat -c '%u:%g:%a' /etc/cron.d/xy-acme) != 0:0:644 ]]; then
+            install -o root -g root -m 0644 "$work/xy-acme" /etc/cron.d/xy-acme
+        fi
     fi
     # 同一环境一天只在交互操作中成功检查一次，定时任务仍照常自动升级。
     local marker=/run/xy/acme-local.checked last=0
@@ -444,11 +552,7 @@ prepare_certificate() {
             warn 'ACME 工具更新失败，继续使用已安装的工具处理证书。'
         fi
     fi
-    # 不强制刷新未到期证书，避免重复运行触发 CA 限额。
-    acme_cert_dir=$ACME_BASE/$DOMAIN
-    [[ ${#ECC[@]} -eq 0 ]] || acme_cert_dir=${acme_cert_dir}_ecc
-    # 域名切换时只登记本次才激活的任务，失败后可单独撤回。
-    if [[ -n ${1:-} && $1 != "$DOMAIN" && ! -e $acme_cert_dir/$DOMAIN.conf ]]; then
+    if [[ ! -e $acme_cert_dir/$DOMAIN.conf && ( ${1:-} == first || ${1:-} == switch ) ]]; then
         pending_conf=$acme_cert_dir/$DOMAIN.conf
     fi
     # acme.sh --remove 将续期配置改名；切回曾使用的域名时恢复完整配置。
@@ -459,7 +563,7 @@ prepare_certificate() {
         [[ -z $(ss -H -ltn 'sport = :80') ]] || die 'TCP 80 已被占用，无法使用 standalone 验证。'
         say '申请证书：公网 TCP 80 必须可达；如有 AAAA 记录，IPv6 也须正确。'
         rc=0
-        run_logged "$ACME" --home "$ACME_BASE" --issue --server letsencrypt --standalone --keylength ec-256 -d "$DOMAIN" || rc=$?
+        XY_STAGE_ONLY=1 run_logged "$ACME" --home "$ACME_BASE" --issue --server letsencrypt --standalone --keylength ec-256 -d "$DOMAIN" || rc=$?
         [[ $rc -eq 0 || $rc -eq 2 ]] || die "证书申请失败（退出码 $rc）。"
     fi
     # 每个域名单独暂存；回调检查当前域名，防止旧域名覆盖新证书。
@@ -536,8 +640,10 @@ installation_failure() {
     error "安装未完成：$phase（退出码 $rc）。"
     case $phase in
         '检查系统及依赖') hint '请检查软件源、服务器网络及 apt/dpkg 是否被其他进程占用。';;
+        '检查已有配置') hint '请核对配置文件和域名记录，原文件已保留。';;
         '配置节点') hint '请输入有效的域名、未被占用的端口和 xHTTP 路径。';;
-        '安装 / 更新 Xray') hint '请检查服务器能否访问 GitHub；可用 XY_VERBOSE=1 xy 查看详细输出。';;
+        '查询 Xray 版本') hint '请稍后选择 1 重试，尚未替换 Xray 核心。';;
+        '安装 / 更新 Xray') hint '请检查上方安装器输出及 GitHub 下载连接。';;
         '准备域名证书') hint '请核对域名 A/AAAA 解析、TCP 80 放行及占用情况，并查看上方 ACME 错误。';;
         *) hint '请运行 journalctl -u xray -n 50 --no-pager 查看服务日志；如显示备份路径，请保留备份。';;
     esac
@@ -547,10 +653,17 @@ installation_failure() {
 restore_xray_upgrade() {
     local backup=$1 previous_invocation=$2 was_active=$3 previous_enabled=$4
     shift 4
-    local file entry current_enabled invocation failed=0
+    local file entry current_enabled invocation metadata current failed=0
     for file in "$@"; do
         entry=$backup$file
         if [[ -e $entry || -L $entry ]]; then
+            # 上游可能尚未写入就已失败。保留未变文件的 inode 和运行中核心。
+            if [[ -f $entry && ! -L $entry && -f $file && ! -L $file ]] &&
+               metadata=$(stat -c '%f:%u:%g:%y' -- "$entry") &&
+               current=$(stat -c '%f:%u:%g:%y' -- "$file") &&
+               [[ $metadata == "$current" ]] && cmp -s -- "$entry" "$file"; then
+                continue
+            fi
             atomic_copy "$entry" "$file" || failed=1
         else
             rm -f -- "$file" || failed=1
@@ -573,6 +686,7 @@ restore_xray_upgrade() {
         if [[ -z $invocation || $invocation != "$previous_invocation" ]] ||
            ! systemctl is-active --quiet xray; then
             healthy_restart || failed=1
+            if (( ! failed )); then record_deployment; fi
         fi
     elif systemctl is-active --quiet xray; then
         systemctl stop xray || failed=1
@@ -623,13 +737,43 @@ deployment_matches() {
         fingerprint=$(deployment_fingerprint) && [[ $fingerprint == "$(<"$STAMP")" ]]
 }
 
+# 只查稳定版，固定本轮安装的目标。查询失败不能视为已经是最新版本。
+latest_release() {
+    local status tag
+    status=$(curl -sS --location --proto '=https' --tlsv1.2 --retry 2 \
+        --connect-timeout 10 --max-time 35 -o "$work/release.json" \
+        -w '%{http_code}' "$RELEASE_URL") || die '无法连接 GitHub 版本接口。'
+    if [[ $status != 200 ]]; then
+        if [[ $status == 403 || $status == 429 ]] &&
+           jq -e '(.message // "") | test("rate limit";"i")' "$work/release.json" >/dev/null 2>&1; then
+            die "GitHub API 请求受限（HTTP $status）。"
+        fi
+        die "GitHub 版本接口返回 HTTP $status。"
+    fi
+    tag=$(jq -er 'select(.draft == false and .prerelease == false) | .tag_name' "$work/release.json") ||
+        die 'GitHub 未返回有效稳定版。'
+    [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die 'Xray 稳定版本号格式异常。'
+    printf '%s' "$tag"
+}
+
+current_release() {
+    local output label version rest
+    output=$(/usr/local/bin/xray -version) || return 1
+    read -r label version rest <<< "$output"
+    [[ $label == Xray && $version =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
+    printf 'v%s' "${version#v}"
+}
+
 install_xray() (
     set -e
     local work= existing=0 rollback=0 was_active=0 invocation= enabled= file
-    local first_installer=0 new_service=0 load_state=
+    local first_installer=0 new_service=0 load_state= managed=0 skip_core=0
+    local current= latest= selected= links= core_result= cert_result= service_result=
+    local -a version_args=()
     local PORT XPATH UUID INSTALL_CONFIRMED phase='检查系统及依赖' show_install_output=yes
     local core=/usr/local/bin/xray geodata=/usr/local/share/xray
-    local -a upgrade_files=("${DEPLOY_FILES[@]}")
+    local -a upgrade_files=("${DEPLOY_FILES[@]}") saved_bindings=()
+    local pending_conf= binding_commit=0 preserve_work=0
     finish_install() {
         local rc=$?
         trap '' HUP INT TERM
@@ -640,6 +784,9 @@ install_xray() (
            { [[ ! -s $CONFIG ]] || jq -es 'length == 1 and .[0] == {}' "$CONFIG" >/dev/null 2>&1; }; then
             rm -f -- "$CONFIG" || warn '未能清理首次安装的占位配置。'
         fi
+        if (( rc != 0 && ! binding_commit )); then
+            rollback_bindings || preserve_work=1
+        fi
         if (( rollback )); then
             if ! restore_xray_upgrade "$work/previous" "$invocation" "$was_active" "$enabled" "${upgrade_files[@]}"; then
                 error "升级恢复未完成，备份保留于：$work/previous。" >&2
@@ -648,7 +795,7 @@ install_xray() (
             say '升级失败，已恢复原 Xray 核心、配置、证书及服务状态。' >&2
         fi
         if (( rc != 0 )); then installation_failure "$phase" "$rc" >&2; fi
-        [[ -z $work ]] || rm -rf -- "$work"
+        [[ -z $work || $preserve_work == 1 ]] || rm -rf -- "$work"
         return "$rc"
     }
     trap 'finish_install || exit $?' EXIT
@@ -661,6 +808,7 @@ install_xray() (
     dependencies
     success '系统依赖检查完成。'
     if [[ -f $CONFIG ]]; then
+        phase='检查已有配置'
         existing=1
     else
         phase='配置节点'
@@ -670,6 +818,8 @@ install_xray() (
     lock
     if (( existing )); then
         managed_config
+        DOMAIN=$(read_domain)
+        links=$(collect_links "$CONFIG" "$DOMAIN")
     else
         [[ ! -e $CONFIG ]] || die '其他操作已创建配置，请重新打开菜单 1。'
         local listeners
@@ -677,17 +827,35 @@ install_xray() (
         [[ -z $listeners ]] || die "TCP $PORT 已被占用，请重新选择端口。"
     fi
     work=$(mktemp -d)
-    phase='安装 / 更新 Xray'
-    stage 2 4 '安装 / 更新 Xray…' '正在下载或更新 Xray 核心，请稍候…'
+    phase='查询 Xray 版本'
+    stage 2 4 '检查 Xray 版本…'
     if (( existing )); then
-        [[ -s $DOMAIN_FILE ]] || die '旧配置缺少 /etc/xray-cert/domain.txt，请先补入实际域名。'
-        DOMAIN=$(<"$DOMAIN_FILE")
-        domain_valid "$DOMAIN" || die '保存的域名格式无效。'
         cp -p -- "$CONFIG" "$work/candidate.json"
+        if [[ -f $core && -f /etc/systemd/system/xray.service ]]; then managed=1; fi
     fi
-    download "$INSTALL_URL" "$work/install-release.sh"
-    bash -n "$work/install-release.sh"
-    if (( existing )) && [[ -f $core && -f /etc/systemd/system/xray.service ]]; then
+    if [[ ! -e $core ]] || current=$(current_release); then
+        latest=$(latest_release)
+        selected=$latest
+        if [[ -n $current ]]; then
+            # 保留比稳定版更新的核心。不要让 --version 造成降级。
+            selected=$(printf '%s\n' "$current" "$latest" | LC_ALL=C sort -V | tail -n 1)
+            if [[ $selected == "$current" ]] && (( managed )); then
+                skip_core=1
+                core_result="$current（版本未变）"
+            fi
+        fi
+        version_args=(--version "$selected")
+    else
+        warn '当前版本格式不明，交由官方安装器检查，保留完整升级保护。'
+    fi
+    phase='安装 / 更新 Xray'
+    if (( ! skip_core )); then
+        download "$INSTALL_URL" "$work/install-release.sh"
+        bash -n "$work/install-release.sh"
+    fi
+    if (( skip_core )); then
+        say "保留 Xray $current，跳过核心下载和备份。"
+    elif (( managed )); then
         invocation=$(systemctl show -p InvocationID --value xray)
         if systemctl is-active --quiet xray; then was_active=1; fi
         enabled=$(systemctl is-enabled xray) || :
@@ -700,7 +868,7 @@ install_xray() (
         rollback=1
         # 临时目录隔离上游的递归权限修改，保留现有服务单元及日志。
         run_logged env -u JSONS_PATH DAT_PATH="$work/geodata" JSON_PATH="$work/config" \
-            bash "$work/install-release.sh" install --manually-restart-later --no-update-service --without-logfiles
+            bash "$work/install-release.sh" install "${version_args[@]}" --manually-restart-later --no-update-service --without-logfiles
         if [[ -d $work/geodata ]]; then
             [[ -s $work/geodata/geoip.dat && -s $work/geodata/geosite.dat ]] ||
                 die 'Xray 数据文件不完整。'
@@ -719,9 +887,15 @@ install_xray() (
                 new_service=1
             fi
         fi
-        run_logged bash "$work/install-release.sh" install
+        run_logged bash "$work/install-release.sh" install "${version_args[@]}"
     fi
-    success 'Xray 核心安装 / 更新完成。'
+    if (( ! skip_core )); then
+        if [[ -n $selected ]]; then
+            [[ $(current_release) == "$selected" ]] || die '安装后的版本与目标不一致。'
+        fi
+        core_result=$(current_release) || core_result='已完成检查'
+        success "Xray 核心 $core_result"
+    fi
     if (( ! existing )); then
         # 官方安装器可能写入空配置；失败重试时不能把它误认成已有节点。
         if [[ -e $CONFIG || -L $CONFIG ]]; then
@@ -731,7 +905,7 @@ install_xray() (
             rm -f -- "$CONFIG"
         fi
     fi
-    require_tools
+    require_tools openssl curl
     directories
     if (( existing )); then
         say '已有配置：保留全部用户、UUID、端口和路径。'
@@ -744,14 +918,22 @@ install_xray() (
           tlsSettings:{certificates:[{certificateFile:$cert,keyFile:$key}]}}}],
           outbounds:[{protocol:"freedom"}]}
         ' > "$work/candidate.json"
+        links=$(collect_links "$work/candidate.json" "$DOMAIN")
     fi
     phase='准备域名证书'
-    stage 3 4 '准备域名证书…' '正在检查或申请证书，请稍候…'
-    prepare_certificate
-    success '域名证书已准备完成。'
+    stage 3 4 '准备域名证书…'
+    if (( existing )); then prepare_certificate; else prepare_certificate first; fi
+    if cmp -s "$STAGE/server.crt" "$CERT" && cmp -s "$STAGE/server.key" "$KEY"; then
+        cert_result='复用已有证书'
+    else
+        cert_result='已部署新证书'
+    fi
     phase='检查配置并启动服务'
-    stage 4 4 '检查配置并启动服务…'
-    if (( rollback )) && deployment_matches "$work/candidate.json"; then
+    stage 4 4 '检查配置及服务…'
+    service_result='运行中（已重新部署）'
+    if (( ! existing )); then service_result='运行中'; fi
+    if (( managed && skip_core )) && deployment_matches "$work/candidate.json"; then
+        service_result='运行中（未重启）'
         say '部署文件与运行状态一致，跳过重启。'
     elif (( rollback || new_service )); then
         apply_config "$work/candidate.json" yes "$DOMAIN" yes
@@ -761,11 +943,16 @@ install_xray() (
     first_installer=0
     if [[ $(systemctl is-enabled xray 2>/dev/null) != enabled ]]; then systemctl enable xray; fi
     rollback=0
+    binding_commit=1
+    exec 9>&-
     section '安装结果'
     say "安装阶段 $(installation_bar 4 4)"
+    printf '\n'
+    field 'Xray 核心' "$core_result" 94
+    field '域名证书' "$cert_result" 32
+    field '服务状态' "$service_result" 32
     success '安装/更新完成；证书续期回调已注册。'
-    field '服务状态' '运行中' 32
-    list_users locked
+    show_links "$links"
     hint '以后输入 xy 打开管理菜单；普通用户使用 sudo xy。'
 )
 
@@ -798,19 +985,22 @@ renew_reload() (
     fi
     rotate_renew_log /var/log/xray_cron_error.log
     exec >>/var/log/xray_cron_error.log 2>&1
-    require_tools
+    require_tools openssl
     managed_config
     if [[ -n ${1:-} ]]; then
         domain_valid "$1" || die '续期回调域名无效。'
         [[ $1 == "$(cat "$DOMAIN_FILE")" ]] || { say '忽略旧域名的续期回调。'; exit 0; }
         STAGE=$CERT_DIR/staging/$1
     fi
+    local keep_stopped=no state
+    state=$(systemctl show -p ActiveState --value xray)
+    if [[ $state == inactive ]]; then keep_stopped=yes; fi
     directories
     if deployment_matches "$CONFIG"; then
         say '证书及运行状态未变，跳过重启。'
         exit 0
     fi
-    apply_config "$CONFIG" yes
+    apply_config "$CONFIG" yes '' no "$keep_stopped"
 )
 
 restart_xray() (
@@ -870,12 +1060,12 @@ cleanup_old_domain_cert() {
 
 update_domain_cert() (
     set -e
-    require_tools
-    local OLD_DOMAIN DOMAIN CONFIRM FORCE_RENEW=no work old_acme old_base pending_conf=
-    local -a old_ecc
+    require_tools openssl curl
+    local OLD_DOMAIN DOMAIN CONFIRM FORCE_RENEW=no work old_acme old_base links
+    local -a old_ecc saved_bindings=()
+    local pending_conf= binding_commit=0 old_suffix=
     managed_config
-    OLD_DOMAIN=$(<"$DOMAIN_FILE")
-    domain_valid "$OLD_DOMAIN" || die '保存的域名格式无效。'
+    OLD_DOMAIN=$(read_domain)
     section '更新域名及证书'
     field '当前域名' "$OLD_DOMAIN" 35
     ask DOMAIN '请输入新域名（留空保留当前域名，仅更新证书）：'
@@ -899,13 +1089,8 @@ update_domain_cert() (
         local rc=$?
         trap - EXIT
         trap '' HUP INT TERM
-        if (( rc != 0 )) && [[ -n $pending_conf && -f $pending_conf && ! -L $pending_conf &&
-                              -s $DOMAIN_FILE && $(<"$DOMAIN_FILE") == "$OLD_DOMAIN" ]]; then
-            if "$ACME" --home "$ACME_BASE" --remove -d "$DOMAIN" "${ECC[@]}" >/dev/null; then
-                say "已撤回本次新增的 $DOMAIN 续期任务，证书存档已保留。" >&2
-            else
-                warn "未能停止 $DOMAIN 的续期任务，请检查 ACME 日志。" >&2
-            fi
+        if (( rc != 0 && ! binding_commit )); then
+            rollback_bindings || exit 1
         fi
         rm -rf -- "$work"
         exit "$rc"
@@ -915,6 +1100,7 @@ update_domain_cert() (
     trap 'exit 130' INT
     trap 'exit 143' TERM
     cp "$CONFIG" "$work/candidate.json"
+    links=$(collect_links "$work/candidate.json" "$DOMAIN")
 
     stage 1 3 '准备原域名续期配置…'
     # 先迁移旧域名的回调；后续申请/部署失败时旧域名仍可续期。
@@ -924,6 +1110,8 @@ update_domain_cert() (
     old_acme=$ACME; old_base=$ACME_BASE; old_ecc=("${ECC[@]}")
     [[ -f $old_acme ]] || die '找不到原 ACME 环境，请先选择菜单 1 安装/更新。'
     if [[ $target_domain != "$OLD_DOMAIN" ]]; then
+        if (( ${#old_ecc[@]} )); then old_suffix=_ecc; fi
+        save_binding "$old_base/$OLD_DOMAIN$old_suffix/$OLD_DOMAIN.conf"
         install -d -o root -g root -m 0700 "$CERT_DIR/staging/$OLD_DOMAIN"
         XY_STAGE_ONLY=1 run_logged "$old_acme" --home "$old_base" --install-cert -d "$OLD_DOMAIN" "${old_ecc[@]}" \
             --key-file "$CERT_DIR/staging/$OLD_DOMAIN/server.key" \
@@ -932,25 +1120,27 @@ update_domain_cert() (
     fi
     DOMAIN=$target_domain
     stage 2 3 '准备目标域名证书…'
-    prepare_certificate "$OLD_DOMAIN"
+    if [[ $DOMAIN == "$OLD_DOMAIN" ]]; then prepare_certificate; else prepare_certificate switch; fi
     stage 3 3 '检查并部署域名及证书…'
     if [[ $DOMAIN == "$OLD_DOMAIN" && $FORCE_RENEW == no ]] && deployment_matches "$work/candidate.json"; then
+        binding_commit=1
         success '证书有效，配置和运行状态未变，已跳过重启。'
-        list_users locked
+        exec 9>&-
+        show_links "$links"
         exit 0
     fi
     apply_config "$work/candidate.json" yes "$DOMAIN"
-    pending_conf=
+    binding_commit=1
     if [[ $DOMAIN != "$OLD_DOMAIN" ]]; then
         # 成功切换后才停止旧域名续期，旧证书存档保留。
         if ! "$old_acme" --home "$old_base" --remove -d "$OLD_DOMAIN" "${old_ecc[@]}"; then
             say '提示：旧域名续期未能停止，其回调会被忽略；请检查 ACME 日志。' >&2
         fi
     fi
-    success '域名及证书更新完成。用户、UUID、端口和路径已保留。'
-    say '如更换了域名，请使用下方新链接更新客户端：'
-    list_users locked
     exec 9>&-
+    success '域名及证书更新完成。用户、UUID、端口和路径已保留。'
+    if [[ $DOMAIN != "$OLD_DOMAIN" ]]; then say '请使用下方新链接更新客户端。'; fi
+    show_links "$links"
     if [[ $DOMAIN != "$OLD_DOMAIN" ]]; then
         field '待清理旧域名' "$OLD_DOMAIN" 35
         warn '请先使用新链接确认客户端可以连接；清理后切回旧域名需要重新申请证书。'
@@ -959,8 +1149,6 @@ update_domain_cert() (
         if ! read -r CONFIRM; then
             say '未确认清理，已保留旧域名证书。'
         elif [[ $CONFIRM =~ ^[Yy]$ ]]; then
-            local old_suffix=
-            [[ ${#old_ecc[@]} -eq 0 ]] || old_suffix=_ecc
             lock
             if [[ $(cat "$DOMAIN_FILE") != "$DOMAIN" ]] ||
                ! cleanup_old_domain_cert "$OLD_DOMAIN" "$old_base" "$old_suffix"; then
@@ -975,20 +1163,23 @@ update_domain_cert() (
 add_user() (
     set -e
     require_tools
-    local EMAIL UUID temp
+    local EMAIL UUID temp domain links
     section '添加用户'
     ask EMAIL '请输入新用户名/邮箱：'
     [[ -n $EMAIL && ${#EMAIL} -le 128 && $EMAIL != *[[:cntrl:]]* ]] || die '用户名须为 1–128 字符且不含控制字符。'
     lock
     managed_config
+    domain=$(read_domain)
     jq -e --arg email "$EMAIL" 'any(.inbounds[0].settings.clients[]; .email==$email)' "$CONFIG" >/dev/null && die '此用户名已存在。'
     temp=$(mktemp "$XRAY_DIR/.xy-candidate.XXXXXX")
     trap 'rm -f -- "$temp"' EXIT
     UUID=$(new_uuid)
     jq --arg id "$UUID" --arg email "$EMAIL" '.inbounds[0].settings.clients += [{id:$id,email:$email}]' "$CONFIG" > "$temp"
+    links=$(collect_links "$temp" "$domain" "$EMAIL" "$UUID")
     apply_config "$temp"
+    exec 9>&-
     success "已添加用户：$EMAIL"
-    print_link "$EMAIL" "$UUID"
+    show_links "$links"
 )
 
 del_user() (
@@ -1023,42 +1214,56 @@ del_user() (
     success "已删除用户：$EMAIL"
 )
 
-# 有参数时输出单个用户，否则按配置顺序导出所有用户。
-print_link() {
-    local domain records email link
-    domain=$(<"$DOMAIN_FILE") || return
+# 在持锁期间校验并生成快照，先确认能导出再提交。终端显示不占用锁。
+collect_links() {
+    local config=$1 domain=$2
     domain_valid "$domain" || die '域名记录异常，无法生成链接。'
-    records=$(jq -er --arg domain "$domain" --arg email "${1:-}" --arg uuid "${2:-}" '
+    jq -er --arg domain "$domain" --arg email "${3:-}" --arg uuid "${4:-}" '
         .inbounds[0] as $inbound |
         ($inbound.port | tonumber) as $port |
         if ($port >= 1 and $port <= 65535 and ($port|floor)==$port)
         then . else error("无效的监听端口") end |
-        (($inbound.streamSettings.xhttpSettings.path // "/") | @uri) as $path |
-        (if $uuid == "" then $inbound.settings.clients else [{email: $email, id: $uuid}] end)[] |
-        if ((.id | type) != "string" or (.id | length) == 0 or (.email | type) != "string")
+        ($inbound.streamSettings.xhttpSettings.path // "/") as $raw |
+        if ($raw | type=="string" and startswith("/") and (test("[[:cntrl:][:space:]?#]")|not))
+        then . else error("无效的 xHTTP 路径") end |
+        ($raw | @uri) as $path |
+        (if $uuid == "" then $inbound.settings.clients else
+          [$inbound.settings.clients[] | select(.id==$uuid and .email==$email)] end)[] |
+        if ((.id | type) != "string" or (.id | length) == 0 or (.email | type) != "string"
+            or (.email | test("[[:cntrl:]]")) or (.id | test("[[:cntrl:][:space:]@?#]")))
         then error("配置中的用户信息不完整") else . end |
         "\(.email)\u001f" +
         "vless://\(.id)@\($domain):\($port)?encryption=none&security=tls&type=xhttp&path=\($path)#\(.email | @uri)"
-    ' "$CONFIG") || return
-    # 用户名禁止控制字符，使用单元分隔符保留空格和反斜杠。
+    ' "$config" || die '无法生成节点链接，请核对端口、路径和用户信息。'
+}
+
+render_links() {
+    local email link format
+    format=$'\n  用户名      %s\n%s\n'
+    if color_enabled; then
+        format=$'\n  用户名      \033[94m%s\033[0m\n\033[32m%s\033[0m\n'
+    fi
     while IFS=$'\x1f' read -r email link; do
-        printf '\n'
-        field '用户名' "$email" 94
-        paint 32 "$link"
-        printf '\n'
-    done <<< "$records"
+        printf "$format" "$email" "$link" || return 1
+    done <<< "$1"
+}
+
+show_links() {
+    render_links "$1" || warn '操作已生效，链接未完整显示。请用菜单 4 重新查看。' >&2
 }
 
 list_users() (
     set -e
-    command -v jq >/dev/null || die '缺少 jq，请先选择菜单 1 安装/更新。'
-    if [[ ${1:-} != locked ]]; then
-        install -d -o root -g root -m 0700 /run/xy
-        exec 8>>"$LOCK"
-        flock -s -w 10 8 || die '正在更新配置，请稍后查看链接。'
-    fi
+    local domain links c
+    for c in jq flock; do command -v "$c" >/dev/null || die "缺少 $c，请先选择菜单 1 安装/更新。"; done
+    install -d -o root -g root -m 0700 /run/xy
+    exec 8>>"$LOCK"
+    flock -s -w 10 8 || die '正在更新配置，请稍后查看链接。'
     managed_config
-    print_link
+    domain=$(read_domain)
+    links=$(collect_links "$CONFIG" "$domain")
+    exec 8>&-
+    render_links "$links" || die '链接未能完整显示。'
 )
 
 uninstall_snapshot() {
@@ -1141,7 +1346,9 @@ main() {
             *) warn '无效选项，请输入 1–8。'; continue;;
         esac
         rc=$?
-        if (( rc != 0 )) && [[ $CHOICE != 1 ]]; then error "操作未完成（退出码 $rc），请查看上方错误。"; fi
+        if (( rc != 0 && rc != 1 )) && [[ $CHOICE != 1 ]]; then
+            error "操作未完成（退出码 $rc），请查看上方错误。"
+        fi
         pause
     done
 }
