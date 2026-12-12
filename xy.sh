@@ -83,7 +83,6 @@ installation_bar() {
     printf -v empty '%*s' "$((total - completed))" ''
     printf '[%s%s] 已完成 %d/%d' "${filled// /#}" "${empty// /-}" "$completed" "$total"
 }
-}
 
 # 只包装外部命令，保留失败信息和退出码。
 run_logged() (
