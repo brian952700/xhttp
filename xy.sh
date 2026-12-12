@@ -70,9 +70,9 @@ stage() {
 field() {
     local gap='  '
     case $1 in
-        用户名) gap='    ';;
-        TLS) gap='       ';;
-        监听端口|当前域名|目标域名|服务状态) gap='   ';;
+        用户名) gap='      ';;
+        TLS) gap='         ';;
+        监听端口|当前域名|目标域名|服务状态) gap='    ';;
     esac
     printf '  %s%s' "$1" "$gap"; paint "$3" "$2"; printf '\n'
 }
@@ -936,6 +936,7 @@ update_domain_cert() (
     stage 3 3 '检查并部署域名及证书…'
     if [[ $DOMAIN == "$OLD_DOMAIN" && $FORCE_RENEW == no ]] && deployment_matches "$work/candidate.json"; then
         success '证书有效，配置和运行状态未变，已跳过重启。'
+        list_users locked
         exit 0
     fi
     apply_config "$work/candidate.json" yes "$DOMAIN"

@@ -262,7 +262,13 @@ install_xray""", check_result=False, input='retry.example.test\n8443\n/ci\ny\n',
           all(text in failure.stderr for text in ('fixture-dependency-error', '检查系统及依赖', '软件源')) and
           baseline == (CONFIG.read_bytes(), digest(CERT), digest(KEY)))
 
-    manager("run_logged() { echo 'unexpected package manager invocation' >&2; return 1; }\ndependencies")
+    manager("""run_logged() { echo 'unexpected package manager invocation' >&2; return 1; }
+dpkg-query() { echo query >> /tmp/xy-ci-package-count; command dpkg-query "$@"; }
+dependencies""")
+    check('one package query, no package install on current system',
+          Path('/tmp/xy-ci-package-count').read_text().splitlines() == ['query'])
+    owner = manager('listening 8443 1', check_result=False, capture_output=True)
+    check('a listener owned by another PID is not accepted', owner.returncode != 0)
 
     # Presentation checks use real PTYs; links must stay identical when copied.
     plain = manager('print_link admin ' + admin, capture_output=True).stdout
@@ -516,7 +522,8 @@ install_xray'''
     previous_instance = service_instance()
     result = manager('update_domain_cert', input='\nn\ny\n', capture_output=True)
     check('same-domain update skips unchanged service',
-          '已跳过重启' in result.stdout and previous_instance == service_instance())
+          '已跳过重启' in result.stdout and 'vless://' in result.stdout
+          and previous_instance == service_instance())
     proxy_test(admin)
 
 
@@ -701,7 +708,6 @@ update_domain_cert"""
     child.expect_exact(MENU)
     child.sendline('5')
     child.expect_exact('确定彻底卸载？[y/N]：')
-    child.sendline('y')
     manager('add_user', input='last-minute-change\n')
     child.sendline('y')
     child.expect_exact('域名或配置已变化')
@@ -711,6 +717,7 @@ update_domain_cert"""
     child.sendline('5')
     child.expect_exact('确定彻底卸载？[y/N]：')
     child.sendline('y')
+    child.expect_exact('卸载完成。')
     close(child)
     check('uninstall removes manager/config/cert/cron/logs', all(not p.exists() for p in (
         CONFIG, CERT, KEY, Path('/usr/local/bin/xy'), Path('/etc/cron.d/xy-acme'),
