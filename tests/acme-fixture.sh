@@ -10,7 +10,8 @@ while (($#)); do
         --reloadcmd) reload=$2; shift 2;;
         --home) home=$2; shift 2;;
         -d) domain=$2; shift 2;;
-        --server|--keylength) shift 2;;
+        --server) shift 2;;
+        --keylength) keylength=$2; shift 2;;
         --auto-upgrade|--ecc|--standalone|--force) shift;;
         *) printf 'Unexpected fixture argument: %s\n' "$1" >&2; exit 1;;
     esac
@@ -32,6 +33,7 @@ case $mode in
         bash -c "$reload";;
     --remove) mv -- "$home/${domain}_ecc/$domain.conf" "$home/${domain}_ecc/$domain.conf.removed";;
     --issue)
+        [[ ${keylength:-} == ec-384 ]] || { echo "Expected --keylength ec-384" >&2; exit 1; }
         if [[ $domain == new.example.test ]]; then
             mkdir -p "$home/${domain}_ecc"
             touch "$home/${domain}_ecc/$domain.conf"

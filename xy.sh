@@ -563,7 +563,7 @@ prepare_certificate() {
         [[ -z $(ss -H -ltn 'sport = :80') ]] || die 'TCP 80 已被占用，无法使用 standalone 验证。'
         say '申请证书：公网 TCP 80 必须可达；如有 AAAA 记录，IPv6 也须正确。'
         rc=0
-        XY_STAGE_ONLY=1 run_logged "$ACME" --home "$ACME_BASE" --issue --server letsencrypt --standalone --keylength ec-256 -d "$DOMAIN" || rc=$?
+        XY_STAGE_ONLY=1 run_logged "$ACME" --home "$ACME_BASE" --issue --server letsencrypt --standalone --keylength ec-384 -d "$DOMAIN" || rc=$?
         [[ $rc -eq 0 || $rc -eq 2 ]] || die "证书申请失败（退出码 $rc）。"
     fi
     # 每个域名单独暂存；回调检查当前域名，防止旧域名覆盖新证书。
@@ -644,7 +644,7 @@ installation_failure() {
         '配置节点') hint '请输入有效的域名、未被占用的端口和 xHTTP 路径。';;
         '查询 Xray 版本') hint '请稍后选择 1 重试，尚未替换 Xray 核心。';;
         '安装 / 更新 Xray') hint '请检查上方安装器输出及 GitHub 下载连接。';;
-        '准备域名证书') hint '请核对域名 A/AAAA 解析、TCP 80 放行及占用情况，并查看上方 ACME 错误。';;
+        '准备域名证书') hint '请先查看上方 ACME 错误。若域名验证失败，请核对 A/AAAA 解析、TCP 80 放行及占用情况。';;
         *) hint '请运行 journalctl -u xray -n 50 --no-pager 查看服务日志；如显示备份路径，请保留备份。';;
     esac
 }
