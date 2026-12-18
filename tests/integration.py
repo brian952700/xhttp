@@ -586,7 +586,18 @@ install_xray"""
     check('automatic renewal installs valid files while a stopped node remains stopped',
           not active() and digest(CERT) == digest(FIXTURE / 'fullchain.cer')
           and not Path('/run/xy/deployed.sha').exists())
-    manager('restart_xray')
+    # A stopped unit may have been unloaded by systemd before startup.
+    manager("""
+        systemctl() {
+            if [[ $1 == reset-failed ]]; then
+                echo 'Unit xray.service not loaded.' >&2
+                return 1
+            fi
+            command systemctl "$@"
+        }
+        restart_xray
+    """)
+    check('stopped unit starts without reset-failed', active())
     proxy_test(admin)
 
 
