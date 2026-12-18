@@ -285,10 +285,8 @@ listening() {
 healthy_restart() {
     local port pid last= stable=0 i
     port=$(configured_port) || return 1
-    # 首次启动时 systemd 可能尚未加载服务，只有失败状态才需要重置。
-    if systemctl is-failed --quiet xray; then
-        systemctl reset-failed xray || return 1
-    fi
+    # 清除连续重启计数。首次启动时服务可能尚未加载，以实际启动和监听检查为准。
+    systemctl reset-failed xray 2>/dev/null || :
     systemctl restart xray || return 1
     # 同一进程连续四次持有配置端口才通过，防止把启动循环或其他进程当成成功。
     for (( i=0; i<20; i++ )); do

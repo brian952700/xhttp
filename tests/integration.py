@@ -597,7 +597,7 @@ install_xray"""
         }
         restart_xray
     """)
-    check('stopped unit starts without reset-failed', active())
+    check('stopped unit starts despite reset-failed error', active())
     proxy_test(admin)
 
 
